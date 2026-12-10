@@ -141,6 +141,10 @@ jobs:
         if: matrix.java == '8'
         run: cargo test --locked --release -p lean-pq-native --test abi
 
+      - name: Test the native ABI with jemalloc
+        if: matrix.java == '8'
+        run: cargo test --locked --release -p lean-pq-native --test abi --features jemalloc
+
       - name: Test Java bindings
         run: |
           bindings/java/gradlew -p bindings/java test \

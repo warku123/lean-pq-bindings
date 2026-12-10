@@ -94,7 +94,7 @@ error naming the platform.
 
 To load a different build instead, set `-Dlean.pq.native.path=/path/to/liblean_pq_native.so`
 (or `.dylib`, or `lean_pq_native.dll`) before first use; the bundled libraries are then ignored. Build one with
-`cargo build --locked --release -p lean-pq-native` from the repository root.
+`cargo build --locked --release -p lean-pq-native --features jemalloc` from the repository root.
 
 ## Build and test
 
@@ -108,7 +108,8 @@ bindings/java/gradlew -p bindings/java test -PleanPqTestJavaVersion=8
 
 The test task builds the shared `lean_pq_native` library in release mode (debug builds of leanVM
 prove roughly 30x slower) and supplies its path through `-Dlean.pq.native.path`. One aggregation
-takes seconds and roughly 1.6 GB of memory.
+takes seconds and roughly 1.6 GB of memory. On Unix the library allocates with jemalloc, which keeps
+freed pages mapped for the next proof, so the JVM's resident memory stays at the library's peak.
 
 `bindings/java/gradlew -p bindings/java jar` bundles the freshly built host library only. To bundle prebuilt
 libraries instead, pass `-PleanPqNativeDir=DIR`, where `DIR/<platform>/` holds the library for each

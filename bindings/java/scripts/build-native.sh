@@ -5,6 +5,8 @@
 #   macos-universal:             x86_64 + arm64, built with lipo on macOS or cargo-zigbuild on Linux
 #   windows-x86_64:              x86_64-pc-windows-gnu (needs a Windows host with MinGW-w64's gcc and
 #                                objdump on PATH; run it from Git Bash)
+# Every Unix library is a shared library that the jar loads with dlopen, so each is built with the
+# `jemalloc` feature of lean-pq-native. Windows keeps the system allocator.
 set -eu
 
 if [ "$#" -ne 2 ]; then
@@ -33,7 +35,8 @@ case "$platform" in
         # Rust target triples without the glibc suffix, so .cargo/config.toml's per-target rustflags apply.
         rust_target=x86_64-unknown-linux-gnu
         if [ "$platform" = linux-aarch64 ]; then rust_target=aarch64-unknown-linux-gnu; fi
-        cargo zigbuild --locked --manifest-path "$manifest" --release --target "$rust_target.2.17"
+        cargo zigbuild --locked --manifest-path "$manifest" --release --target "$rust_target.2.17" \
+            --features jemalloc
         install -m 0644 "$target_dir/$rust_target/release/liblean_pq_native.so" "$out_dir/liblean_pq_native.so"
         versions=$(readelf --version-info --wide "$out_dir/liblean_pq_native.so")
         newest=$(printf '%s\n' "$versions" | grep -o 'GLIBC_[0-9.]*' | sed 's/^GLIBC_//' | sort -uV | tail -n 1)
@@ -51,7 +54,8 @@ case "$platform" in
         library=liblean_pq_native.dylib
         if [ "$(uname -s)" = Darwin ]; then
             for target in x86_64-apple-darwin aarch64-apple-darwin; do
-                cargo build --locked --manifest-path "$manifest" --release --target "$target"
+                cargo build --locked --manifest-path "$manifest" --release --target "$target" \
+                    --features jemalloc
             done
             lipo -create -output "$out_dir/$library" \
                 "$target_dir/x86_64-apple-darwin/release/$library" \
@@ -60,7 +64,7 @@ case "$platform" in
         else
             # Use Zig's system-library stubs and align Rust with Zig 0.15.2's macOS baseline.
             MACOSX_DEPLOYMENT_TARGET=13.0 cargo zigbuild --locked --manifest-path "$manifest" \
-                --release --target universal2-apple-darwin
+                --release --target universal2-apple-darwin --features jemalloc
             install -m 0644 "$target_dir/universal2-apple-darwin/release/$library" "$out_dir/$library"
         fi
         ;;

@@ -7,5 +7,16 @@ publish = false
 [lib]
 crate-type = ["cdylib", "staticlib", "rlib"]
 
+[features]
+# jemalloc as this crate's global allocator, for the shared library that a host loads. A proof allocates
+# gigabytes of short-lived buffers and frees them before it returns; an allocator that returns the
+# freed pages to the kernel makes the next proof fault each page in again. Off by default, so the
+# static archive that Go, Zig and Nim link keeps the system allocator.
+jemalloc = ["dep:tikv-jemallocator"]
+
 [dependencies]
 lean-pq = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+# Global-dynamic TLS, so the shared library loads with dlopen into any host.
+tikv-jemallocator = { version = "0.7", features = ["disable_initial_exec_tls"], optional = true }

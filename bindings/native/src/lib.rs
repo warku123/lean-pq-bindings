@@ -4,6 +4,21 @@
 //! wrappers (Java FFM, Go cgo, Zig) offer normal managed objects over the `lean_pq` facade.
 #![allow(clippy::missing_safety_doc)] // Safety contract is documented in include/lean_pq_native.h.
 
+/// The prover frees gigabytes of short-lived buffers before each proof returns. An allocator that
+/// returns the freed pages to the kernel makes the next proof fault each page in again, so the
+/// `jemalloc` feature makes this library allocate with jemalloc and keep the freed pages mapped.
+/// The cost is resident memory: the host holds the library's peak until it exits.
+#[cfg(all(unix, feature = "jemalloc"))]
+#[global_allocator]
+static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+/// jemalloc reads this before its first allocation. Dirty pages never decay, so freed memory stays
+/// mapped. Huge pages stay off: each arena a host thread touches would hold one, and a host calls
+/// in from many threads.
+#[cfg(all(unix, feature = "jemalloc"))]
+#[export_name = "_rjem_malloc_conf"]
+static MALLOC_CONF: &[u8; 18] = b"dirty_decay_ms:-1\0";
+
 use lean_pq::{sphincs, xmss, Aggregate, Message, MESSAGE_LEN, PUBLIC_KEY_LEN};
 use std::cell::RefCell;
 use std::ffi::c_int;

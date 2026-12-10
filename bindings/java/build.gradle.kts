@@ -64,7 +64,7 @@ val nativeLibraryName = when {
 val nativeLibrary = rootProject.projectDir.resolve("../../target/release/$nativeLibraryName")
 
 val buildNative by tasks.registering(Exec::class) {
-    commandLine("cargo", "build", "--locked", "--manifest-path", "../native/Cargo.toml", "--release")
+    commandLine("cargo", "build", "--locked", "--manifest-path", "../native/Cargo.toml", "--release", "--features", "jemalloc")
 }
 
 tasks.test {
