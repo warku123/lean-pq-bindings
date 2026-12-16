@@ -279,11 +279,12 @@ final class Native {
 
     /**
      * Names the linux-x86_64 library: the fastest tier this CPU supports, or the portable build.
-     * {@code -Dlean.pq.native.tier=base|x86v3clmul|x86v4|x86v4gfni} forces one instead.
+     * {@code -Dlean.pq.native.tier=auto|base|x86v3clmul|x86v4|x86v4gfni} forces one instead;
+     * the default, {@code auto}, picks by the CPU's features.
      */
     private static String linuxX86LibraryName() {
         String forced = System.getProperty(TIER_PROPERTY);
-        if (forced != null && !forced.trim().isEmpty()) {
+        if (forced != null && !forced.trim().isEmpty() && !forced.equals("auto")) {
             if (!forced.equals("base") && !Arrays.asList(X86_TIERS).contains(forced)) {
                 throw new IllegalArgumentException("-D" + TIER_PROPERTY + " must be base or one of "
                     + String.join(", ", X86_TIERS) + ", got " + forced);
