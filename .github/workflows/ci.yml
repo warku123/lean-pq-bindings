@@ -178,6 +178,9 @@ jobs:
             grep -qx "org/ethereum/leanpq/native/linux-$arch/liblean_pq_native.so" "$RUNNER_TEMP/jitpack-jar-contents"
           done
           grep -qx "org/ethereum/leanpq/native/macos-universal/liblean_pq_native.dylib" "$RUNNER_TEMP/jitpack-jar-contents"
+          for tier in x86v3clmul x86v4 x86v4gfni; do
+            grep -qx "org/ethereum/leanpq/native/linux-x86_64/liblean_pq_native_$tier.so" "$RUNNER_TEMP/jitpack-jar-contents"
+          done
           grep -q '<artifactId>jna</artifactId>' "$artifact.pom"
 
       - uses: actions/upload-artifact@v4

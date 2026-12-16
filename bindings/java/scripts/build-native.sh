@@ -38,17 +38,36 @@ case "$platform" in
         cargo zigbuild --locked --manifest-path "$manifest" --release --target "$rust_target.2.17" \
             --features jemalloc
         install -m 0644 "$target_dir/$rust_target/release/liblean_pq_native.so" "$out_dir/liblean_pq_native.so"
-        versions=$(readelf --version-info --wide "$out_dir/liblean_pq_native.so")
-        newest=$(printf '%s\n' "$versions" | grep -o 'GLIBC_[0-9.]*' | sed 's/^GLIBC_//' | sort -uV | tail -n 1)
-        if [ -z "$newest" ]; then
-            echo "no glibc version requirement found in liblean_pq_native.so" >&2
-            exit 1
+        if [ "$platform" = linux-x86_64 ]; then
+            # One extra build per CPU tier. Native.java loads the fastest tier whose features the CPU has.
+            for tier in x86v3clmul x86v4 x86v4gfni; do
+                case "$tier" in
+                    x86v3clmul) features="avx2,bmi1,bmi2,fma,lzcnt,movbe,f16c,popcnt,pclmulqdq,vpclmulqdq" ;;
+                    x86v4) features="avx2,bmi1,bmi2,fma,lzcnt,movbe,f16c,popcnt,pclmulqdq,vpclmulqdq,avx512f,avx512bw,avx512cd,avx512dq,avx512vl" ;;
+                    x86v4gfni) features="avx2,bmi1,bmi2,fma,lzcnt,movbe,f16c,popcnt,pclmulqdq,vpclmulqdq,avx512f,avx512bw,avx512cd,avx512dq,avx512vl,gfni,avx512vbmi" ;;
+                esac
+                # RUSTFLAGS replaces .cargo/config.toml's per-target flags, so name every feature.
+                RUSTFLAGS="-C target-feature=+$(printf '%s' "$features" | sed 's/,/,+/g')" \
+                CARGO_TARGET_DIR="$target_dir-$tier" \
+                    cargo zigbuild --locked --manifest-path "$manifest" --release \
+                        --target "$rust_target.2.17" --features jemalloc
+                install -m 0644 "$target_dir-$tier/$rust_target/release/liblean_pq_native.so" \
+                    "$out_dir/liblean_pq_native_$tier.so"
+            done
         fi
-        if [ "$(printf '%s\n2.17\n' "$newest" | sort -V | tail -n 1)" != 2.17 ]; then
-            echo "liblean_pq_native.so needs GLIBC_$newest, above the 2.17 baseline" >&2
-            exit 1
-        fi
-        echo "newest glibc symbol version: GLIBC_$newest"
+        for staged in "$out_dir"/liblean_pq_native*.so; do
+            versions=$(readelf --version-info --wide "$staged")
+            newest=$(printf '%s\n' "$versions" | grep -o 'GLIBC_[0-9.]*' | sed 's/^GLIBC_//' | sort -uV | tail -n 1)
+            if [ -z "$newest" ]; then
+                echo "no glibc version requirement found in $staged" >&2
+                exit 1
+            fi
+            if [ "$(printf '%s\n2.17\n' "$newest" | sort -V | tail -n 1)" != 2.17 ]; then
+                echo "$staged needs GLIBC_$newest, above the 2.17 baseline" >&2
+                exit 1
+            fi
+            echo "$staged: newest glibc symbol version GLIBC_$newest"
+        done
         ;;
     macos-universal)
         library=liblean_pq_native.dylib

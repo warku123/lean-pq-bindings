@@ -82,6 +82,14 @@ The full-platform release bundles all four entries. JitPack bundles the Linux an
 | macOS arm64 and x86_64 (one universal library; x86_64 needs AVX2 and PCLMULQDQ) | `org/ethereum/leanpq/native/macos-universal/liblean_pq_native.dylib` |
 | Windows x86_64 (Windows 10 or newer; CPU with AVX2 and PCLMULQDQ) | `org/ethereum/leanpq/native/windows-x86_64/lean_pq_native.dll` |
 
+On Linux x86_64 the jar also bundles one build per CPU tier, named
+`liblean_pq_native_<tier>.so`: `x86v3clmul` (adds VPCLMULQDQ), `x86v4` (adds
+AVX-512F/BW/CD/DQ/VL) and `x86v4gfni` (adds GFNI and AVX512VBMI). First use loads the fastest tier
+whose features all appear in `/proc/cpuinfo`, and falls back to the portable `liblean_pq_native.so`
+otherwise, including when `/proc` is unavailable. Set `-Dlean.pq.native.tier=base` to force the
+portable build, or to a tier name to force that build. Only Linux x86_64 has tiers; the other
+platforms keep one library each.
+
 On Linux and macOS, first use copies the library into a new owner-only directory under
 `java.io.tmpdir`, loads it, and deletes the copy; that directory must allow executable mappings.
 Windows cannot delete a loaded DLL, so there the library is installed once per build as

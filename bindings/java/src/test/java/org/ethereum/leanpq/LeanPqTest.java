@@ -107,6 +107,26 @@ class LeanPqTest {
     }
 
     @Test
+    void selectsTheFastestTierOnlyWhenEveryFeatureIsPresent() {
+        String base = "avx2 bmi1 bmi2 fma abm movbe f16c popcnt pclmulqdq vpclmulqdq";
+        String v4 = "avx512f avx512bw avx512cd avx512dq avx512vl";
+        String all = base + " " + v4 + " gfni avx512vbmi";
+        assertTrue(Native.hasTierFeatures(all, "x86v4gfni"));
+        assertTrue(Native.hasTierFeatures(all, "x86v4"));
+        assertTrue(Native.hasTierFeatures(all, "x86v3clmul"));
+        assertTrue(Native.hasTierFeatures(all.replace("abm", "lzcnt"), "x86v4gfni"));
+
+        assertFalse(Native.hasTierFeatures(all.replace(" gfni", ""), "x86v4gfni"));
+        assertTrue(Native.hasTierFeatures(all.replace(" gfni", ""), "x86v4"));
+        assertFalse(Native.hasTierFeatures(all.replace("avx512bw", ""), "x86v4"));
+        assertTrue(Native.hasTierFeatures(all.replace("avx512bw", ""), "x86v3clmul"));
+        assertFalse(Native.hasTierFeatures(all.replace("vpclmulqdq", ""), "x86v3clmul"));
+        assertFalse(Native.hasTierFeatures(all.replace("abm", ""), "x86v3clmul"));
+        assertFalse(Native.hasTierFeatures(null, "x86v4gfni"));
+        assertFalse(Native.hasTierFeatures("", "x86v3clmul"));
+    }
+
+    @Test
     void closeDefersDestructionUntilTheLastBorrowEnds() {
         AtomicInteger destroyed = new AtomicInteger();
         Pointer pointer = Pointer.createConstant(1);

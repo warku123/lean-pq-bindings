@@ -15,8 +15,10 @@ import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.ToIntFunction;
 
 /** Maps the native ABI through JNA without exposing native addresses in the public API. */
@@ -33,6 +35,13 @@ final class Native {
     private static final int CHECKED_ERROR = 1;
     private static final long U32_MAX = 0xffff_ffffL;
     private static final String NATIVE_PATH_PROPERTY = "lean.pq.native.path";
+    private static final String TIER_PROPERTY = "lean.pq.native.tier";
+    /** CPU tiers of the linux-x86_64 library, fastest first. The portable build is always present. */
+    private static final String[] X86_TIERS = {"x86v4gfni", "x86v4", "x86v3clmul"};
+    private static final List<String> X86V3CLMUL_FEATURES = Arrays.asList(
+        "avx2", "bmi1", "bmi2", "fma", "movbe", "f16c", "popcnt", "pclmulqdq", "vpclmulqdq");
+    private static final List<String> X86V4_FEATURES = Arrays.asList(
+        "avx512f", "avx512bw", "avx512cd", "avx512dq", "avx512vl");
     private static final String DEFAULT_ERROR = "native lean-pq operation failed";
 
     private Native() {}
@@ -184,6 +193,9 @@ final class Native {
             case "windows-x86_64":
                 library = "lean_pq_native.dll";
                 break;
+            case "linux-x86_64":
+                library = linuxX86LibraryName();
+                break;
             default:
                 library = "liblean_pq_native.so";
         }
@@ -263,6 +275,66 @@ final class Native {
 
     private static boolean hasContent(Path file, byte[] bytes) throws IOException {
         return Files.isRegularFile(file) && Files.size(file) == bytes.length && Arrays.equals(Files.readAllBytes(file), bytes);
+    }
+
+    /**
+     * Names the linux-x86_64 library: the fastest tier this CPU supports, or the portable build.
+     * {@code -Dlean.pq.native.tier=base|x86v3clmul|x86v4|x86v4gfni} forces one instead.
+     */
+    private static String linuxX86LibraryName() {
+        String forced = System.getProperty(TIER_PROPERTY);
+        if (forced != null && !forced.trim().isEmpty()) {
+            if (!forced.equals("base") && !Arrays.asList(X86_TIERS).contains(forced)) {
+                throw new IllegalArgumentException("-D" + TIER_PROPERTY + " must be base or one of "
+                    + String.join(", ", X86_TIERS) + ", got " + forced);
+            }
+            return forced.equals("base") ? "liblean_pq_native.so" : "liblean_pq_native_" + forced + ".so";
+        }
+        for (String tier : X86_TIERS) {
+            if (cpuHasTier(tier)) {
+                return "liblean_pq_native_" + tier + ".so";
+            }
+        }
+        return "liblean_pq_native.so";
+    }
+
+    private static boolean cpuHasTier(String tier) {
+        try {
+            // The kernel lists only features it supports; an unreadable /proc keeps the portable build.
+            for (String line : Files.readAllLines(Paths.get("/proc/cpuinfo"), StandardCharsets.UTF_8)) {
+                if (line.startsWith("flags") || line.startsWith("Features")) {
+                    return hasTierFeatures(line.substring(line.indexOf(':') + 1), tier);
+                }
+            }
+            return false;
+        } catch (IOException error) {
+            return false;
+        }
+    }
+
+    static boolean hasTierFeatures(String flagsText, String tier) {
+        if (flagsText == null) {
+            return false;
+        }
+        Set<String> present = new HashSet<>(Arrays.asList(flagsText.trim().split("\\s+")));
+        if (!present.containsAll(X86V3CLMUL_FEATURES)) {
+            return false;
+        }
+        // LZCNT appears as abm in /proc/cpuinfo.
+        if (!present.contains("abm") && !present.contains("lzcnt")) {
+            return false;
+        }
+        switch (tier) {
+            case "x86v3clmul":
+                return true;
+            case "x86v4":
+                return present.containsAll(X86V4_FEATURES);
+            case "x86v4gfni":
+                return present.containsAll(X86V4_FEATURES)
+                    && present.contains("gfni") && present.contains("avx512vbmi");
+            default:
+                throw new IllegalArgumentException("unknown CPU tier " + tier);
+        }
     }
 
     /** Names the jar's native resource directory for this JVM's platform. */
