@@ -24,8 +24,9 @@ final class Native {
     static final int PUBLIC_KEY_LENGTH = 32;
     static final int MESSAGE_LENGTH = 32;
     static final int SEED_LENGTH = 32;
-    static final int XMSS_SIGNATURE_LENGTH = 2404;
+    static final int XMSS_SIGNATURE_LENGTH = 1556;
     static final int SPHINCS_SIGNATURE_LENGTH = 7740;
+    static final int VRF_ROOT_LENGTH = 32;
 
     static final int CLAIM_LENGTH = PUBLIC_KEY_LENGTH + MESSAGE_LENGTH;
 
@@ -37,8 +38,16 @@ final class Native {
 
     private Native() {}
 
-    static void setup() {
-        check(Abi.lpq_setup());
+    static void setup(int threads) {
+        check(Abi.lpq_setup(threads));
+    }
+
+    static void setLowMemory(boolean on) {
+        Abi.lpq_set_low_memory(on ? 1 : 0);
+    }
+
+    static int protocolVersion() {
+        return Abi.lpq_protocol_version();
     }
 
     /** Returns {@code bytes} after checking it is non-null and exactly {@code length} bytes long. */
@@ -60,16 +69,44 @@ final class Native {
         }
     }
 
+    static Pointer xmssFromSeedPruned(byte[] seed, long first, long last) {
+        int firstLeaf = u32(first, "first");
+        int lastLeaf = u32(last, "last");
+        try (Memory input = copy(seed)) {
+            return handle(out -> Abi.lpq_xmss_secret_key_from_seed_pruned(input, seed.length, firstLeaf, lastLeaf, out));
+        }
+    }
+
+    static Pointer xmssFromCacheBytes(byte[] seed, byte[] publicKey, byte[] cache) {
+        try (Memory seedInput = copy(seed); Memory keyInput = copy(publicKey); Memory cacheInput = copy(cache)) {
+            return handle(out -> Abi.lpq_xmss_secret_key_from_cache_bytes(
+                seedInput, seed.length, keyInput, publicKey.length, cacheInput, cache.length, out));
+        }
+    }
+
     static byte[] xmssToBytes(Pointer key) {
         return buffer(out -> Abi.lpq_xmss_secret_key_to_bytes(key, out));
+    }
+
+    static byte[] xmssCacheToBytes(Pointer key) {
+        return buffer(out -> Abi.lpq_xmss_secret_key_cache_to_bytes(key, out));
     }
 
     static byte[] xmssPublicKey(Pointer key) {
         return buffer(out -> Abi.lpq_xmss_secret_key_public_key(key, out));
     }
 
-    static void xmssPrepare(Pointer key, long leafIndex) {
-        check(Abi.lpq_xmss_secret_key_prepare(key, u32(leafIndex, "leafIndex")));
+    /** The key's first and last leaf index, as unsigned 32-bit integers. */
+    static long[] xmssLeafIndices(Pointer key) {
+        try (Memory out = new Memory(2 * Integer.BYTES)) {
+            Pointer first = out;
+            Pointer last = out.share(Integer.BYTES);
+            check(Abi.lpq_xmss_secret_key_leaf_indices(key, first, last));
+            return new long[] {
+                Integer.toUnsignedLong(first.getInt(0)),
+                Integer.toUnsignedLong(last.getInt(0)),
+            };
+        }
     }
 
     static byte[] xmssSign(Pointer key, byte[] message, long leafIndex) {
@@ -126,9 +163,7 @@ final class Native {
     }
 
     /** Records are concatenated {@code pk|msg|sig} entries of the scheme's fixed record width. */
-    static Pointer aggregate(List<Pointer> children, byte[] xmss, byte[] sphincs) {
-        long xmssCount = xmss.length / (CLAIM_LENGTH + XMSS_SIGNATURE_LENGTH);
-        long sphincsCount = sphincs.length / (CLAIM_LENGTH + SPHINCS_SIGNATURE_LENGTH);
+    static Pointer aggregate(List<Pointer> children, byte[] xmss, long xmssCount, byte[] sphincs, long sphincsCount) {
         try (Memory childPointers = pointerArray(children);
              Memory xmssRecords = copy(xmss);
              Memory sphincsRecords = copy(sphincs)) {
@@ -137,13 +172,29 @@ final class Native {
         }
     }
 
+    /** {@link #aggregate}, proving exactly the given claims, as {@link #aggregateFromBytes} takes them. */
+    static Pointer aggregateOnly(
+            List<Pointer> children, byte[] xmss, long xmssCount, byte[] sphincs, long sphincsCount,
+            byte[] xmssClaims, long xmssClaimCount, byte[] sphincsClaims, long sphincsClaimCount) {
+        try (Memory childPointers = pointerArray(children);
+             Memory xmssRecords = copy(xmss);
+             Memory sphincsRecords = copy(sphincs);
+             Memory xmssClaimRecords = copy(xmssClaims);
+             Memory sphincsClaimRecords = copy(sphincsClaims)) {
+            return handle(out -> Abi.lpq_aggregate_create_only(childPointers, children.size(),
+                xmssRecords, xmssCount, sphincsRecords, sphincsCount,
+                xmssClaimRecords, xmssClaimCount, sphincsClaimRecords, sphincsClaimCount, out));
+        }
+    }
+
     /** Claims are concatenated 64-byte {@code pk|msg} records. */
-    static Pointer aggregateFromBytes(byte[] bytes, byte[] xmssClaims, byte[] sphincsClaims) {
+    static Pointer aggregateFromBytes(
+            byte[] bytes, byte[] xmssClaims, long xmssCount, byte[] sphincsClaims, long sphincsCount) {
         try (Memory proof = copy(bytes);
              Memory xmssRecords = copy(xmssClaims);
              Memory sphincsRecords = copy(sphincsClaims)) {
             return handle(out -> Abi.lpq_aggregate_from_bytes(proof, bytes.length,
-                xmssRecords, xmssClaims.length / CLAIM_LENGTH, sphincsRecords, sphincsClaims.length / CLAIM_LENGTH, out));
+                xmssRecords, xmssCount, sphincsRecords, sphincsCount, out));
         }
     }
 
@@ -163,6 +214,56 @@ final class Native {
 
     static void destroyAggregate(Pointer pointer) {
         Abi.lpq_aggregate_destroy(pointer);
+    }
+
+    static Pointer vrfKeyFromSeed(byte[] seed) {
+        try (Memory input = copy(seed)) {
+            return handle(out -> Abi.lpq_vrf_key_from_seed(input, seed.length, out));
+        }
+    }
+
+    static Pointer vrfKeyFromSeedPruned(byte[] seed, long start, long end) {
+        int firstSlot = u32(start, "start");
+        int lastSlot = u32(end, "end");
+        try (Memory input = copy(seed)) {
+            return handle(out -> Abi.lpq_vrf_key_from_seed_pruned(input, seed.length, firstSlot, lastSlot, out));
+        }
+    }
+
+    static Pointer vrfKeyFromCacheBytes(byte[] seed, byte[] root, byte[] cache) {
+        try (Memory seedInput = copy(seed); Memory rootInput = copy(root); Memory cacheInput = copy(cache)) {
+            return handle(out -> Abi.lpq_vrf_key_from_cache_bytes(
+                seedInput, seed.length, rootInput, root.length, cacheInput, cache.length, out));
+        }
+    }
+
+    static byte[] vrfCacheToBytes(Pointer key) {
+        return buffer(out -> Abi.lpq_vrf_key_cache_to_bytes(key, out));
+    }
+
+    static byte[] vrfRoot(Pointer key) {
+        return buffer(out -> Abi.lpq_vrf_key_root(key, out));
+    }
+
+    static byte[] vrfProof(Pointer key, long slot) {
+        int index = u32(slot, "slot");
+        return buffer(out -> Abi.lpq_vrf_key_proof(key, index, out));
+    }
+
+    static void destroyVrfKey(Pointer pointer) {
+        Abi.lpq_vrf_key_destroy(pointer);
+    }
+
+    /** The slot is passed as an unsigned 64-bit integer. */
+    static boolean vrfVerify(byte[] root, long slot, byte[] proof) {
+        try (Memory rootInput = copy(root); Memory proofInput = copy(proof)) {
+            int status = Abi.lpq_vrf_verify(rootInput, root.length, slot, proofInput, proof.length);
+            if (status == CHECKED_ERROR) {
+                return false;
+            }
+            check(status);
+            return true;
+        }
     }
 
     /**
@@ -412,15 +513,23 @@ final class Native {
             com.sun.jna.Native.register(Abi.class, loadLibrary());
         }
 
-        static native int lpq_setup();
+        static native int lpq_setup(long threads);
+        static native void lpq_set_low_memory(int on);
+        static native int lpq_protocol_version();
         static native int lpq_last_error(Pointer out);
         static native void lpq_buffer_free(Pointer data, long length);
 
         static native int lpq_xmss_secret_key_generate(Pointer out);
         static native int lpq_xmss_secret_key_from_bytes(Pointer data, long length, Pointer out);
+        static native int lpq_xmss_secret_key_from_seed_pruned(
+            Pointer seed, long seedLength, int first, int last, Pointer out);
+        static native int lpq_xmss_secret_key_from_cache_bytes(
+            Pointer seed, long seedLength, Pointer publicKey, long publicKeyLength,
+            Pointer cache, long cacheLength, Pointer out);
         static native int lpq_xmss_secret_key_to_bytes(Pointer key, Pointer out);
+        static native int lpq_xmss_secret_key_cache_to_bytes(Pointer key, Pointer out);
         static native int lpq_xmss_secret_key_public_key(Pointer key, Pointer out);
-        static native int lpq_xmss_secret_key_prepare(Pointer key, int leaf);
+        static native int lpq_xmss_secret_key_leaf_indices(Pointer key, Pointer first, Pointer last);
         static native int lpq_xmss_secret_key_sign(Pointer key, Pointer message, long length, int leaf, Pointer out);
         static native void lpq_xmss_secret_key_destroy(Pointer key);
         static native int lpq_xmss_verify(Pointer publicKey, long publicKeyLength, Pointer message, long messageLength,
@@ -438,11 +547,26 @@ final class Native {
 
         static native int lpq_aggregate_create(Pointer children, long childCount, Pointer xmss, long xmssCount,
                                                Pointer sphincs, long sphincsCount, Pointer out);
+        static native int lpq_aggregate_create_only(
+            Pointer children, long childCount, Pointer xmss, long xmssCount, Pointer sphincs, long sphincsCount,
+            Pointer xmssClaims, long xmssClaimCount, Pointer sphincsClaims, long sphincsClaimCount, Pointer out);
         static native int lpq_aggregate_from_bytes(Pointer data, long length, Pointer xmssClaims, long xmssCount,
                                                    Pointer sphincsClaims, long sphincsCount, Pointer out);
         static native int lpq_aggregate_to_bytes(Pointer aggregate, Pointer out);
         static native int lpq_aggregate_xmss_claims(Pointer aggregate, Pointer out);
         static native int lpq_aggregate_sphincs_claims(Pointer aggregate, Pointer out);
         static native void lpq_aggregate_destroy(Pointer aggregate);
+
+        static native int lpq_vrf_key_from_seed(Pointer seed, long seedLength, Pointer out);
+        static native int lpq_vrf_key_from_seed_pruned(
+            Pointer seed, long seedLength, int start, int end, Pointer out);
+        static native int lpq_vrf_key_from_cache_bytes(
+            Pointer seed, long seedLength, Pointer root, long rootLength, Pointer cache, long cacheLength,
+            Pointer out);
+        static native int lpq_vrf_key_cache_to_bytes(Pointer key, Pointer out);
+        static native int lpq_vrf_key_root(Pointer key, Pointer out);
+        static native int lpq_vrf_key_proof(Pointer key, int slot, Pointer out);
+        static native void lpq_vrf_key_destroy(Pointer key);
+        static native int lpq_vrf_verify(Pointer root, long rootLength, long slot, Pointer proof, long proofLength);
     }
 }

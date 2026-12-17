@@ -65,6 +65,10 @@ val nativeLibrary = rootProject.projectDir.resolve("../../target/release/$native
 
 val buildNative by tasks.registering(Exec::class) {
     commandLine("cargo", "build", "--locked", "--manifest-path", "../native/Cargo.toml", "--release")
+    // Compiles the prover's CPU tiers (scripts/tier-rustc), except on a Windows host, which cannot run the wrapper.
+    if (!osName.startsWith("Windows")) {
+        environment("RUSTC_WRAPPER", rootProject.projectDir.resolve("../../scripts/tier-rustc").absolutePath)
+    }
 }
 
 tasks.test {

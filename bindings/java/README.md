@@ -7,15 +7,16 @@ and their zkVM-backed aggregation:
   messages at the same leaf index.
 - **leanSPHINCS**: stateless. A key is its 32-byte seed, signs at most 2^30 messages, and signs
   deterministically.
+- **VRF**: the leanVM consensus VRF tree. A `VrfKey` proves slots under a 32-byte root.
 
 Both schemes use 32-byte public keys and sign 32-byte messages. Signatures are plain `byte[]`
-values: 2404 bytes for leanXMSS and 7740 bytes for leanSPHINCS. An `Aggregate` proves that each
+values: 1556 bytes for leanXMSS and 7740 bytes for leanSPHINCS. An `Aggregate` proves that each
 listed public key signed its message, across both schemes, and can absorb earlier aggregates
 recursively.
 
 The library uses JNA to call the Rust native ABI. The JAR runs on the class path on JDK 8 and
 later, and exposes the named module `org.ethereum.leanpq` on JDK 9 and later. Use
-try-with-resources for `XmssSecretKey`, `SphincsSecretKey`, and `Aggregate`.
+try-with-resources for `XmssSecretKey`, `SphincsSecretKey`, `VrfKey`, and `Aggregate`.
 
 ## Install from JitPack
 
@@ -92,9 +93,18 @@ for `x86_64-pc-windows-gnu` and imports only DLLs that ship with Windows, so it 
 or MinGW runtime. Other platforms, including musl-based Linux and Windows on arm64, fail with an
 error naming the platform.
 
+The x86_64 and Linux aarch64 libraries hold the prover once per CPU tier and run the fastest one
+the CPU supports; they need an x86_64 CPU with AVX2 and PCLMULQDQ. Except on Windows, the Rust
+code allocates with jemalloc and keeps freed pages, so a process that aggregated keeps its peak
+memory. See [Proving](../../README.md#proving).
+
 To load a different build instead, set `-Dlean.pq.native.path=/path/to/liblean_pq_native.so`
-(or `.dylib`, or `lean_pq_native.dll`) before first use; the bundled libraries are then ignored. Build one with
-`cargo build --locked --release -p lean-pq-native` from the repository root.
+(or `.dylib`, or `lean_pq_native.dll`) before first use; the bundled libraries are then ignored.
+Build one from the repository root, with the prover's CPU tiers:
+
+```sh
+RUSTC_WRAPPER="$PWD/scripts/tier-rustc" cargo build --locked --release -p lean-pq-native
+```
 
 ## Build and test
 
@@ -107,8 +117,8 @@ bindings/java/gradlew -p bindings/java test -PleanPqTestJavaVersion=8
 ```
 
 The test task builds the shared `lean_pq_native` library in release mode (debug builds of leanVM
-prove roughly 30x slower) and supplies its path through `-Dlean.pq.native.path`. One aggregation
-takes seconds and roughly 1.6 GB of memory.
+prove roughly 30x slower), with the prover's CPU tiers except on Windows, and supplies its path
+through `-Dlean.pq.native.path`. One aggregation takes seconds and a few gigabytes of memory.
 
 `bindings/java/gradlew -p bindings/java jar` bundles the freshly built host library only. To bundle prebuilt
 libraries instead, pass `-PleanPqNativeDir=DIR`, where `DIR/<platform>/` holds the library for each
@@ -176,7 +186,8 @@ Builds without `signingInMemoryKey` skip signing. Before the key expires, extend
 ```java
 import org.ethereum.leanpq.*;
 
-try (XmssSecretKey xmss = XmssSecretKey.fromSeed(seed32);
+// A testnet key: fromSeed(seed) is the specification's, over every leaf index.
+try (XmssSecretKey xmss = XmssSecretKey.fromSeedPruned(seed32, 0, 1023);
      SphincsSecretKey sphincs = SphincsSecretKey.fromSeed(otherSeed32)) {
     byte[] xmssSignature = xmss.sign(message32, 7);
     boolean xmssValid = LeanPq.xmssVerify(xmss.publicKey(), message32, xmssSignature);
@@ -187,20 +198,48 @@ try (XmssSecretKey xmss = XmssSecretKey.fromSeed(seed32);
 ```
 
 leanXMSS keys are stateful: persist your own durable high-water leaf index alongside
-`XmssSecretKey.toBytes()` and advance it before publishing a signature. `prepare(leafIndex)`
-precomputes signing state ahead of time. Secret-key bytes are secret material: the 32-byte
-leanXMSS seed or the 32-byte leanSPHINCS seed.
+`XmssSecretKey.toBytes()` and advance it before publishing a signature. Secret-key bytes are
+secret material: the 32-byte leanXMSS seed or the 32-byte leanSPHINCS seed.
+
+Building the specification's leanXMSS key (`generate`, `fromSeed`, `fromBytes`) hashes all `2^32`
+one-time keys, which takes hours on one thread and can be neither interrupted nor resumed: build it
+once and keep its cache. `cacheToBytes()` returns that cache, which holds no secret (64 MiB for
+the specification's key), and `fromCacheBytes(seed, publicKey, cache)` loads the key from it
+without building the tree, checking it against the public key. `fromSeedPruned(seed, first, last)`
+builds a key over those leaf indices only, for testnets and custom setups: its public key is not
+the specification's, so keep the range with the seed. `sign` throws `LeanPqException` for a leaf
+index outside the key's range.
+
+## VRF
+
+```java
+try (VrfKey key = VrfKey.fromSeedPruned(vrfSeed32, 1000, 2000)) { // a testnet range
+    byte[] root = key.root();
+    byte[] proof = key.proof(1500);
+    boolean opens = LeanPq.vrfVerify(root, 1500, proof);
+}
+```
+
+A VRF key is a 32-byte seed and its slots, the whole tree unless pruned. `fromSeed(seed)` builds
+the specification's key, which hashes all `2^31` slots: keep its cache with `cacheToBytes()` and
+rebuild the key with `fromCacheBytes(seed, root, cache)`. A proof is 1024 bytes.
 
 ## Aggregation
 
 `LeanPq.aggregate(children, xmss, sphincs)` verifies every raw signature before proving, accepts
-at most 16 children, and runs one proof at a time per process. `toBytes()` encodes the proof
+at most 16 children, and runs one proof at a time per process. `LeanPq.aggregateOnly` takes the
+claims the result must prove as well, each one the inputs cover. `toBytes()` encodes the proof
 alone, as leanVM encodes it: send the claims alongside it, or let the receiver rebuild them, as
 Ethereum does from its validator bitfields. `Aggregate.fromBytes(bytes, xmssClaims, sphincsClaims)`
 verifies the proof against exactly the claims you pass, in any order (a repeated claim counts
 once), and throws `LeanPqException` for any other set of claims or bytes that are not a proof, so
-every `Aggregate` is proven. `LeanPq.setup()` moves the one-time guest build ahead of the first
-proof; calling it is optional and idempotent.
+every `Aggregate` is proven.
+
+`LeanPq.setup(threads)` starts the prover before the first proof with `threads` threads (0: one
+per physical core); it throws `LeanPqException` if the prover already runs with another count.
+`LeanPq.setLowMemory(true)` lowers the peak memory and slows proving. `LeanPq.protocolVersion()`
+is the protocol version: proofs and signatures interoperate only between builds with the same one.
+See [Proving](../../README.md#proving).
 
 ```java
 import java.util.Collections;
