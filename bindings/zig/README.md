@@ -1,14 +1,13 @@
-# lean-pq Zig bindings
-
 Safe Zig bindings for [leanVM](https://github.com/leanEthereum/leanVM)'s post-quantum signatures
-and their zkVM-backed recursive aggregation:
+and their zkVM-backed recursive aggregation into one proof:
 
 - **leanXMSS**: stateful. A key signs at `2^32` leaf indices; never sign two different messages
   at the same leaf index.
-- **leanSPHINCS**: stateless. A key signs at most `2^30` messages; signing is deterministic.
+- **leanSPHINCS**: stateless. A key signs at most 130,687 messages; signing is deterministic.
+- **VRF**: the consensus VRF tree.
 
-Public keys and messages are `[32]u8`; signatures are `[2404]u8` (leanXMSS) and `[7740]u8`
-(leanSPHINCS). `XmssSecretKey`, `SphincsSecretKey`, and `Aggregate` own native handles: call
+Public keys and messages are `[40]u8`; signatures are `[2264]u8` (leanXMSS) and `[6772]u8`
+(leanSPHINCS). `XmssSecretKey`, `SphincsSecretKey`, `VrfKey` and `Aggregate` own native handles: call
 `deinit` exactly once on each. Slices returned by `Aggregate.toBytes`, `xmssClaims`, and
 `sphincsClaims` belong to the caller's allocator.
 
@@ -51,6 +50,7 @@ the binding. On Linux x86_64:
 
 ```sh
 rustup target add x86_64-unknown-linux-gnu
+rustup component add llvm-tools
 cargo install cargo-zigbuild --locked
 sh bindings/native/scripts/stage-static.sh x86_64-unknown-linux-gnu bindings/zig/.native
 cd bindings/zig
@@ -70,62 +70,80 @@ const std = @import("std");
 const lpq = @import("lean_pq");
 
 pub fn main() !void {
-    const allocator = std.heap.page_allocator;
-    const message: lpq.Message = [_]u8{0x42} ** 32;
+    const message: lpq.Message = [_]u8{0x42} ** 40;
 
-    var xmss_key = try lpq.XmssSecretKey.fromSeed([_]u8{0x01} ** 32);
+    // A testnet key: fromSeed(seed) is the specification's.
+    var xmss_key = try lpq.XmssSecretKey.fromSeedPruned([_]u8{0x01} ** 32, 0, 1023);
     defer xmss_key.deinit();
     const xmss_signature = try xmss_key.sign(message, 7);
     try lpq.xmssVerify(try xmss_key.publicKey(), message, &xmss_signature);
+    var other_message = message;
+    other_message[0] ^= 1;
+    try std.testing.expectError(error.InvalidSignature, lpq.xmssVerify(try xmss_key.publicKey(), other_message, &xmss_signature));
 
     var sphincs_key = try lpq.SphincsSecretKey.fromSeed([_]u8{0x02} ** 32);
     defer sphincs_key.deinit();
     const sphincs_signature = try sphincs_key.sign(message);
     try lpq.sphincsVerify(try sphincs_key.publicKey(), message, &sphincs_signature);
 
-    var leaf = try lpq.Aggregate.create(&.{}, &.{.{
-        .public_key = try xmss_key.publicKey(),
-        .message = message,
-        .signature = xmss_signature,
-    }}, &.{.{
-        .public_key = try sphincs_key.publicKey(),
-        .message = message,
-        .signature = sphincs_signature,
-    }});
-    defer leaf.deinit();
-    var root = try lpq.Aggregate.create(&.{&leaf}, &.{}, &.{});
-    defer root.deinit();
-
-    // The encoding is the proof alone; the receiver supplies the claims it expects.
-    const encoded = try root.toBytes(allocator);
-    defer allocator.free(encoded);
-    var received = try lpq.Aggregate.fromBytes(encoded, &.{.{
-        .public_key = try xmss_key.publicKey(),
-        .message = message,
-    }}, &.{.{
-        .public_key = try sphincs_key.publicKey(),
-        .message = message,
-    }});
-    defer received.deinit();
-    const claims = try received.xmssClaims(allocator);
-    defer allocator.free(claims);
-    std.debug.assert(claims.len == 1);
+    var vrf_key = try lpq.VrfKey.initPruned([_]u8{0x03} ** 32, 1000, 1999); // a testnet range: VrfKey.init(seed) is the whole tree
+    defer vrf_key.deinit();
+    const vrf_root = try vrf_key.root();
+    try lpq.vrfVerify(vrf_root, 1500, &try vrf_key.proof(1500));
 }
 ```
 
-Verification failures return `error.InvalidSignature`; other native errors return
-`error.NativeFailure` or `error.NativePanic`, and `lastError` copies the message.
+- Public keys and messages are 40 bytes; signatures are 2264 (`XmssSignature`) or 6772 (`SphincsSignature`) bytes. A leanXMSS signature's first four bytes are its leaf index, little-endian.
+- leanXMSS is stateful: a key has `2^32` leaf indices, and must never sign two messages at the same one. Persist a high-water leaf index next to the key and advance it before publishing a signature.
+- Building a leanXMSS key (`generate`, `fromSeed`, `fromBytes`) hashes all `2^32` one-time keys, which takes hours on one core: build it once and keep its cache (below). The build runs on one thread and can be neither interrupted nor resumed; building the cache in parts, on several threads and with checkpoints, is a coming addition.
+- `XmssSecretKey.fromSeedPruned(seed, first, last)` builds a key over the leaf indices `first` to `last` only, both included, for testnets and custom setups as in the example: its public key is not the specification's, so keep the range with the seed. An empty range and a leaf index outside the range are `error.NativeFailure`.
+- leanSPHINCS is stateless and deterministic: a key signs at most 130,687 messages. Building a key (`generate`, `fromSeed`, `fromBytes`) hashes the first `2^10` one-time keys of the top tree, about 629 thousand Keccak permutations, on one thread. The key keeps them, so `sign` hashes only what the signature needs.
+- `toBytes()` is the key's 32-byte seed, which is secret, so `fromBytes` rebuilds the specification's key. Restore a pruned leanXMSS key with `fromSeedPruned` and its range, or from its cache.
+- `XmssSecretKey.cacheToBytes(allocator)` returns the key's cache, which is not secret: its range and the lowest level of its tree the key stores (80 MiB for the specification's key). `XmssSecretKey.fromCacheBytes(seed, public_key, cache)` loads the key, pruned or not, from it instead of building the tree again, checking it against the public key. Pass the authentic public key, never a copy stored beside the cache: the check does not tie the root to the seed, and a forged root makes the key sign again at a one-time key it already used.
+- Each `XmssSecretKey`, `SphincsSecretKey`, `VrfKey` and `Aggregate` owns a native handle its copies share: call `deinit` on one copy, exactly once, then use none. Returned slices belong to the allocator you pass.
+- A bad signature or VRF proof returns `error.InvalidSignature`. After `error.InvalidSignature`, `error.NativeFailure` or `error.NativePanic`, call `lastError` once on the same thread to get the native message. Errors detected in Zig, such as `error.TooManyChildren`, do not set a native message.
 
-leanXMSS keys are stateful: persist your own durable high-water leaf index alongside
-`XmssSecretKey.toBytes()` and advance it before publishing a signature. Secret key bytes are secret
-material: the leanXMSS or leanSPHINCS seed.
+## Aggregate
 
-`Aggregate.create` verifies every raw signature before proving and runs one proof at a time per
-process; one aggregation takes seconds and about 1.6 GB of memory. `Aggregate.toBytes` encodes the
-proof alone, without its claims: send the claims alongside it, or let the receiver rebuild them.
-`Aggregate.fromBytes(data, xmss_claims, sphincs_claims)` verifies that the proof proves exactly
-those claims, in any order with a repeated claim counted once, and fails with `error.NativeFailure`
-for malformed bytes or any other claim set; so every `Aggregate` value is proven, and
-`xmssClaims` and `sphincsClaims` return the claims, strictly sorted, in the slice type
-`fromBytes` takes. `setup()` moves the one-time guest build ahead of the first proof; calling it
-is optional and idempotent.
+With the keys and signatures above:
+
+```zig
+const allocator = std.heap.page_allocator;
+
+var leaf = try lpq.Aggregate.create(&.{}, &.{.{
+    .public_key = try xmss_key.publicKey(),
+    .message = message,
+    .signature = xmss_signature,
+}}, &.{.{
+    .public_key = try sphincs_key.publicKey(),
+    .message = message,
+    .signature = sphincs_signature,
+}});
+defer leaf.deinit();
+var root = try lpq.Aggregate.create(&.{&leaf}, &.{}, &.{});
+defer root.deinit();
+
+const encoded = try root.toBytes(allocator);
+defer allocator.free(encoded);
+var received = try lpq.Aggregate.fromBytes(encoded, &.{.{
+    .public_key = try xmss_key.publicKey(),
+    .message = message,
+}}, &.{.{
+    .public_key = try sphincs_key.publicKey(),
+    .message = message,
+}});
+defer received.deinit();
+```
+
+- `Aggregate.create` verifies raw signatures first and takes at most `max_children` (16) children, which it neither consumes nor retains.
+- `Aggregate.createOnly` takes the claims the result proves too, in any order; each must be one the inputs cover.
+- `toBytes` is the proof alone: send the claims (`xmssClaims`, `sphincsClaims`) alongside it.
+- `Aggregate.fromBytes` takes the claims in any order (a repeat counts once) and fails with `error.NativeFailure` for any other set, so every `Aggregate` is proven.
+- `setup(threads)` fails if the prover already runs with another thread count. See [Proving](../../README.md#proving).
+- A process forked after the prover started cannot aggregate.
+
+## VRF
+
+A key is a 32-byte seed. `VrfKey.init(seed)` builds the key over the full tree, whose root depends on the seed alone; it hashes all `2^32` slots, which is slow, so keep its cache (below). `VrfKey.initPruned(seed, first, last)` builds a key over the slots `first` to `last` only, both included, for testnets as in the example: its root is not the full tree's, so keep the range with the seed. A key keeps its tree from one cached layer of about `sqrt(R)` nodes up to the root, for `R` slots. A proof rebuilds the slot's subtree below that layer: about `2 sqrt(R)` permutations, plus at most 302 for each batch of 1024 secrets in that subtree. A proof is 1320 bytes: the slot's 40-byte secret, then its leaf's 32 40-byte siblings, which reveal no other secret. An empty range and a slot outside the range fail with `error.NativeFailure`.
+
+`cacheToBytes(allocator)` encodes the key's cache, its range and cached layer (about `40 sqrt(R)` bytes, no secret), and `VrfKey.fromCacheBytes(seed, root, cache)` rebuilds the key from its seed and that cache without hashing the range, failing if the cache does not lead to `root`.

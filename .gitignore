@@ -15,3 +15,6 @@ bindings/node/node_modules/
 .worktrees/
 bindings/java/.gradle/
 bindings/java/build/
+# Staged static bridge archives (bindings/native/scripts/stage-static.sh): the Go module release
+# bundles them, main never holds them.
+bindings/go/internal/native/*/liblean_pq_native.a

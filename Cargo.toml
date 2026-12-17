@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "bindings/proved_sphincs",
     "bindings/python",
     "bindings/native",
     "bindings/node",
@@ -14,11 +15,16 @@ version = "0.11.1"
 
 [workspace.dependencies]
 # Every leanVM crate must name the same revision: `lean_xmss` and `lean_sphincs` are the signature
-# schemes, which `lean_vm` re-exports alongside the aggregation prover.
-lean_vm = { git = "https://github.com/leanEthereum/leanVM.git", rev = "283686575c4e81790591d2c6e3ed21c69c0e3bbe" }
-lean_xmss = { git = "https://github.com/leanEthereum/leanVM.git", rev = "283686575c4e81790591d2c6e3ed21c69c0e3bbe" }
-lean_sphincs = { git = "https://github.com/leanEthereum/leanVM.git", rev = "283686575c4e81790591d2c6e3ed21c69c0e3bbe" }
+# schemes, `lean_vrf` the VRF tree, `aggregation` the recursive aggregation, and `lean_vm` the
+# prover and verifier; `allocator` is the jemalloc global allocator the native libraries install.
+lean_vm = { git = "https://github.com/leanEthereum/leanVM.git", rev = "1dc254984ed1ec6e8256bced8fe210871df777e2" }
+lean_xmss = { git = "https://github.com/leanEthereum/leanVM.git", rev = "1dc254984ed1ec6e8256bced8fe210871df777e2" }
+lean_sphincs = { git = "https://github.com/leanEthereum/leanVM.git", rev = "1dc254984ed1ec6e8256bced8fe210871df777e2" }
+lean_vrf = { git = "https://github.com/leanEthereum/leanVM.git", rev = "1dc254984ed1ec6e8256bced8fe210871df777e2" }
+aggregation = { git = "https://github.com/leanEthereum/leanVM.git", rev = "1dc254984ed1ec6e8256bced8fe210871df777e2" }
+allocator = { git = "https://github.com/leanEthereum/leanVM.git", rev = "1dc254984ed1ec6e8256bced8fe210871df777e2", features = ["library"] }
 lean-pq = { path = "bindings/rust" }
+proved-sphincs = { path = "bindings/proved_sphincs" }
 
 [profile.release]
 lto = "thin"

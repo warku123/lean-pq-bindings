@@ -12,9 +12,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Use the CPU tiers' rustc wrapper
+        run: echo "RUSTC_WRAPPER=$GITHUB_WORKSPACE/scripts/tier-rustc" >> "$GITHUB_ENV"
+
+      # Linux builds link leanVM's proved leanSPHINCS and leanXMSS code (bindings/proved_sphincs):
+      # clang assembles it and LLVM 19+'s llvm-objcopy localizes it; rustup's llvm-tools has that one.
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: llvm-tools
+          components: rustfmt, clippy, llvm-tools
 
       - uses: Swatinem/rust-cache@v2
 
@@ -53,6 +59,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      # A Windows host cannot run the wrapper.
+      - name: Use the CPU tiers' rustc wrapper
+        if: runner.os != 'Windows'
+        run: echo "RUSTC_WRAPPER=$GITHUB_WORKSPACE/scripts/tier-rustc" >> "$GITHUB_ENV"
 
       - uses: actions/setup-python@v5
         with:
@@ -60,10 +70,13 @@ jobs:
 
       - uses: astral-sh/setup-uv@v7
 
+      # Linux builds link leanVM's proved leanSPHINCS and leanXMSS code (bindings/proved_sphincs):
+      # clang assembles it and LLVM 19+'s llvm-objcopy localizes it; rustup's llvm-tools has that one.
       # rust-toolchain.toml pins the rustc version; this action honors it.
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: llvm-tools
+          components: rustfmt, clippy, llvm-tools
 
       - uses: Swatinem/rust-cache@v2
 
@@ -98,7 +111,11 @@ jobs:
           distribution: temurin
           java-version: "25"
 
+      # Linux builds link leanVM's proved leanSPHINCS and leanXMSS code (bindings/proved_sphincs):
+      # clang assembles it and LLVM 19+'s llvm-objcopy localizes it; rustup's llvm-tools has that one.
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools
 
       - uses: Swatinem/rust-cache@v2
 
@@ -109,6 +126,9 @@ jobs:
 
       - name: Test Java bindings
         run: gradle -p bindings/java test
+
+      - name: Check the CPU tiers are built in
+        run: sh scripts/check-tiers target/release/liblean_pq_native.so
 
       # Publishes the jar (bundling the host-built library) to a throwaway Maven repository and runs a
       # fresh modular consumer of io.github.crate-crypto:lean-pq without lean.pq.native.path.
@@ -131,8 +151,11 @@ jobs:
           distribution: temurin
           java-version: "25"
 
+      # Linux builds link leanVM's proved leanSPHINCS and leanXMSS code (bindings/proved_sphincs):
+      # clang assembles it and LLVM 19+'s llvm-objcopy localizes it; rustup's llvm-tools has that one.
       - uses: dtolnay/rust-toolchain@stable
         with:
+          components: llvm-tools
           targets: x86_64-pc-windows-gnu
 
       - uses: Swatinem/rust-cache@v2
@@ -150,6 +173,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # A Windows host cannot run the wrapper.
+      - name: Use the CPU tiers' rustc wrapper
+        if: runner.os != 'Windows'
+        run: echo "RUSTC_WRAPPER=$GITHUB_WORKSPACE/scripts/tier-rustc" >> "$GITHUB_ENV"
 
       - uses: actions/setup-node@v5
         with:
@@ -157,7 +184,11 @@ jobs:
           cache: npm
           cache-dependency-path: bindings/node/package-lock.json
 
+      # Linux builds link leanVM's proved leanSPHINCS and leanXMSS code (bindings/proved_sphincs):
+      # clang assembles it and LLVM 19+'s llvm-objcopy localizes it; rustup's llvm-tools has that one.
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools
 
       - uses: Swatinem/rust-cache@v2
 
@@ -208,7 +239,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Linux builds link leanVM's proved leanSPHINCS and leanXMSS code (bindings/proved_sphincs):
+      # clang assembles it and LLVM 19+'s llvm-objcopy localizes it; rustup's llvm-tools has that one.
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools
 
       - uses: mlugg/setup-zig@v2
         with:
@@ -263,8 +298,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Linux builds link leanVM's proved leanSPHINCS and leanXMSS code (bindings/proved_sphincs):
+      # clang assembles it and LLVM 19+'s llvm-objcopy localizes it; rustup's llvm-tools has that one.
       - uses: dtolnay/rust-toolchain@stable
         with:
+          components: llvm-tools
           components: llvm-tools
 
       - uses: mlugg/setup-zig@v2
@@ -286,7 +324,7 @@ jobs:
 
       - uses: jiro4989/setup-nim-action@v2
         with:
-          nim-version: 2.2.12
+          nim-version: 2.4.4
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
       # Builds and runs the tests under --mm:refc and --mm:orc, with the warning and hint checks in
@@ -359,7 +397,11 @@ jobs:
           go-version-file: bindings/go/go.mod
           cache-dependency-path: bindings/go/go.mod
 
+      # Linux builds link leanVM's proved leanSPHINCS and leanXMSS code (bindings/proved_sphincs):
+      # clang assembles it and LLVM 19+'s llvm-objcopy localizes it; rustup's llvm-tools has that one.
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools
 
       - uses: mlugg/setup-zig@v2
         with:

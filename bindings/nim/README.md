@@ -1,21 +1,20 @@
-# lean-pq Nim bindings
-
-Nim bindings for [leanVM](https://github.com/leanEthereum/leanVM)'s post-quantum signatures and
-their zkVM-backed recursive aggregation:
+Nim bindings for [leanVM](https://github.com/leanEthereum/leanVM)'s post-quantum signatures,
+their zkVM-backed recursive aggregation and the consensus VRF tree:
 
 - **leanXMSS**: stateful. A key signs at `2^32` leaf indices; never sign two different messages
   at the same leaf index.
-- **leanSPHINCS**: stateless. A key signs at most `2^30` messages; signing is deterministic.
+- **leanSPHINCS**: stateless. A key signs at most 130,687 messages; signing is deterministic.
+- **VRF**: the consensus VRF tree.
 
 The bindings follow the [Status Nim style guide](https://status-im.github.io/nim-style-guide/).
 Every module is `{.push raises: [], gcsafe.}`, fallible calls return `Result[T, string]` from
 [`results`](https://github.com/arnetheduck/nim-results), and verification returns `bool`. They
-build with Nim 2.2.12 or newer under both `--mm:refc` and `--mm:orc`, and the tests compile with
+build with Nim 2.4.4 or newer under both `--mm:refc` and `--mm:orc`, and the tests compile with
 `--styleCheck:error` and a strict `warningAsError` and `hintAsError` set.
 
-Public keys and messages are `array[32, byte]`; signatures are `array[2404, byte]` (leanXMSS) and
-`array[7740, byte]` (leanSPHINCS). `XmssSecretKey`, `SphincsSecretKey` and `LeanPqAggregate` are
-references to native handles. The garbage collector frees each handle once nothing refers to it,
+Public keys and messages are `array[40, byte]`; signatures are `array[2264, byte]` (leanXMSS) and
+`array[6772, byte]` (leanSPHINCS). `XmssSecretKey`, `SphincsSecretKey`, `LeanPqVrfKey` and `LeanPqAggregate` are references to
+native handles. The garbage collector frees each handle once nothing refers to it,
 and `close` frees it at once; every later call on a closed value returns an error.
 
 The binding links a target-matched static `liblean_pq_native.a` produced by the shared Rust bridge.
@@ -26,7 +25,7 @@ this binding, not a public C API.
 ## Install
 
 Each release tags `bindings/nim/v<version>`: a commit that holds only this package with the native
-archives built in, so installing needs no Rust toolchain. Nim 2.2.12 or newer, with Nimble:
+archives built in, so installing needs no Rust toolchain. Nim 2.4.4 or newer, with Nimble:
 
 <!-- x-release-please-start-version -->
 ```nim
@@ -68,6 +67,7 @@ tests, which build with both memory managers. On Linux x86_64:
 
 ```sh
 rustup target add x86_64-unknown-linux-gnu
+rustup component add llvm-tools
 cargo install cargo-zigbuild --locked
 sh bindings/native/scripts/stage-static.sh x86_64-unknown-linux-gnu bindings/nim/native/x86_64-linux-gnu
 cd bindings/nim
@@ -101,10 +101,13 @@ proc main() =
   seed[0] = 0x01
 
   let
-    xmssKey = XmssSecretKey.fromSeed(seed).expect("key")
+    xmssKey = XmssSecretKey.fromSeedPruned(seed, 0, 1023).expect("key") # a testnet key: fromSeed(seed) is the specification's
     xmssPublicKey = xmssKey.publicKey().expect("public key")
     xmssSignature = xmssKey.sign(message, 7).expect("signature")
   doAssert xmssVerify(xmssPublicKey, message, xmssSignature)
+  var otherMessage = message
+  otherMessage[0] = 0x43
+  doAssert not xmssVerify(xmssPublicKey, otherMessage, xmssSignature)
 
   let
     sphincsKey = SphincsSecretKey.generate().expect("key")
@@ -112,23 +115,11 @@ proc main() =
     sphincsSignature = sphincsKey.sign(message).expect("signature")
   doAssert sphincsVerify(sphincsPublicKey, message, sphincsSignature)
 
+  seed[0] = 0x03
   let
-    leaf = LeanPqAggregate.init(
-      xmss = [XmssSignedMessage(
-        publicKey: xmssPublicKey, message: message, signature: xmssSignature)],
-      sphincs = [SphincsSignedMessage(
-        publicKey: sphincsPublicKey, message: message, signature: sphincsSignature)],
-    ).expect("leaf")
-    root = LeanPqAggregate.init([leaf]).expect("root")
-
-  # The encoding is the proof alone: the receiver supplies the claims it expects.
-  let
-    encoded = root.toBytes().expect("bytes")
-    expectedXmss = [LeanPqClaim(publicKey: xmssPublicKey, message: message)]
-    expectedSphincs = [LeanPqClaim(publicKey: sphincsPublicKey, message: message)]
-    received = LeanPqAggregate.fromBytes(encoded, expectedXmss, expectedSphincs).expect("verifies")
-  doAssert received.xmssClaims().expect("claims") == @expectedXmss
-  doAssert LeanPqAggregate.fromBytes(encoded, expectedXmss).isErr()
+    vrfKey = VrfKey.initPruned(seed, 1000, 1999).expect("key") # a testnet range: VrfKey.init(seed) is the whole tree
+    vrfRoot = vrfKey.root().expect("root")
+  doAssert vrfVerify(vrfRoot, 1500, vrfKey.proof(1500).expect("proof"))
 
   # Handles are freed when collected; `close` frees them now.
   xmssKey.close()
@@ -137,17 +128,47 @@ proc main() =
 main()
 ```
 
-leanXMSS keys are stateful: persist your own durable high-water leaf index alongside
-`XmssSecretKey.toBytes()` and advance it before publishing a signature. Secret key bytes are secret
-material, the leanXMSS or leanSPHINCS seed; wipe your copies when done.
+- Public keys and messages are 40 bytes; signatures are 2264 (`XmssSignature`) or 6772 (`SphincsSignature`) bytes. A leanXMSS signature's first four bytes are its leaf index, little-endian.
+- leanXMSS is stateful: a key has `2^32` leaf indices, and must never sign two messages at the same one. Persist a high-water leaf index next to the key and advance it before publishing a signature.
+- Building a leanXMSS key (`generate`, `fromSeed`, `fromBytes`) hashes all `2^32` one-time keys, which takes hours on one core: build it once and keep its cache (below). The build runs on one thread and can be neither interrupted nor resumed; building the cache in parts, on several threads and with checkpoints, is a coming addition.
+- `XmssSecretKey.fromSeedPruned(seed, first, last)` builds a key over the leaf indices `first .. last` only, both included, for testnets and custom setups as in the example: its public key is not the specification's, so keep the range with the seed. An empty range and a leaf index outside the range are errors.
+- leanSPHINCS is stateless and deterministic: a key signs at most 130,687 messages. Building a key (`generate`, `fromSeed`, `fromBytes`) hashes the first `2^10` one-time keys of the top tree, about 629 thousand Keccak permutations, on one thread. The key keeps them, so `sign` hashes only what the signature needs.
+- `toBytes()` is the key's 32-byte seed, which is secret, so `fromBytes` rebuilds the specification's key. Restore a pruned leanXMSS key with `fromSeedPruned` and its range, or from its cache.
+- `XmssSecretKey.cacheToBytes()` returns the key's cache, which is not secret: its range and the lowest level of its tree the key stores (80 MiB for the specification's key). `XmssSecretKey.fromCacheBytes(seed, publicKey, cache)` loads the key, pruned or not, from it instead of building the tree again, checking it against the public key. Pass the authentic public key, never a copy stored beside the cache: the check does not tie the root to the seed, and a forged root makes the key sign again at a one-time key it already used.
+- Fallible calls return `Result[T, string]` from [`results`](https://github.com/arnetheduck/nim-results); verification returns `bool`. Modules are `{.push raises: [], gcsafe.}` and build under `--mm:refc` and `--mm:orc`.
+- Every later call on a closed value returns an error. Do not `close` a value while another thread uses it.
 
-`LeanPqAggregate.init` verifies every raw signature before proving and runs one proof at a time per
-process; one aggregation takes seconds and about 1.6 GB of memory. `LeanPqAggregate.toBytes` encodes
-the proof alone, without its claims: send the claims alongside it, or let the receiver rebuild them.
-`LeanPqAggregate.fromBytes(bytes, xmssClaims, sphincsClaims)` verifies the proof against exactly
-the given claims, in any order with a repeated claim counting once, and fails for any other claim
-set, so every `LeanPqAggregate` value is proven. `xmssClaims` and `sphincsClaims` return the claims
-strictly sorted, in the form `fromBytes` takes. `leanPqSetup()` moves the one-time guest build ahead
-of the first proof; calling it is optional and idempotent.
+## Aggregate
 
-Do not `close` a value while another thread uses it.
+With the keys and signatures above:
+
+```nim
+let
+  leaf = LeanPqAggregate.init(
+    xmss = [XmssSignedMessage(
+      publicKey: xmssPublicKey, message: message, signature: xmssSignature)],
+    sphincs = [SphincsSignedMessage(
+      publicKey: sphincsPublicKey, message: message, signature: sphincsSignature)],
+  ).expect("leaf")
+  root = LeanPqAggregate.init([leaf]).expect("root")
+  encoded = root.toBytes().expect("bytes")
+  received = LeanPqAggregate.fromBytes(
+    encoded,
+    [LeanPqClaim(publicKey: xmssPublicKey, message: message)],
+    [LeanPqClaim(publicKey: sphincsPublicKey, message: message)],
+  ).expect("verifies")
+doAssert received.xmssClaims().expect("claims").len == 1
+```
+
+- `LeanPqAggregate.init` verifies raw signatures first and takes at most `MaxAggregateChildren` (16) children, which it neither consumes nor closes.
+- `LeanPqAggregate.initOnly` takes the claims the result proves too, in any order; each must be one the inputs cover.
+- `toBytes` is the proof alone: send the claims (`xmssClaims`, `sphincsClaims`) alongside it.
+- `LeanPqAggregate.fromBytes` takes the claims in any order (a repeat counts once) and fails for any other set, so every `LeanPqAggregate` is proven.
+- `leanPqSetup(threads)` fails if the prover already runs with another thread count. See [Proving](../../README.md#proving).
+- A process forked after the prover started cannot aggregate.
+
+## VRF
+
+A key is a 32-byte seed. `VrfKey.init(seed)` builds the key over the full tree, whose root depends on the seed alone; it hashes all `2^32` slots, which is slow, so keep its cache (below). `VrfKey.initPruned(seed, first, last)` builds a key over the slots `first` to `last` only, both included, for testnets as in the example: its root is not the full tree's, so keep the range with the seed. A key keeps its tree from one cached layer of about `sqrt(R)` nodes up to the root, for `R` slots. A proof rebuilds the slot's subtree below that layer: about `2 sqrt(R)` permutations, plus at most 302 for each batch of 1024 secrets in that subtree. A proof is 1320 bytes: the slot's 40-byte secret, then its leaf's 32 40-byte siblings, which reveal no other secret. An empty range and a slot outside the range return an error.
+
+`cacheToBytes()` encodes the key's cache, its range and cached layer (about `40 sqrt(R)` bytes, no secret), and `VrfKey.fromCacheBytes(seed, root, cache)` rebuilds the key from its seed and that cache without hashing the range, failing if the cache does not lead to `root`.

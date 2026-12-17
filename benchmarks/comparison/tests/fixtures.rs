@@ -1,5 +1,5 @@
 use lean_pq_comparison::{
-    deterministic_key_material, lean_fixture_signer, lean_fixture_signers, lean_full_key_seed,
+    deterministic_key_material, lean_benchmark_key_seed, lean_fixture_signer, lean_fixture_signers,
     BlsFixtureSet, FixtureSet, FIXTURE_FIRST_LEAF, FIXTURE_LAST_LEAF, MAX_SIGNERS,
     MIXED_CLAIM_COUNTS, MIXED_CLAIM_SIGNATURES,
 };
@@ -141,7 +141,9 @@ fn fixture_signers_are_deterministic_real_signatures_in_the_fixture_range() {
         lean_fixture_signer(0, 1).unwrap(),
         (public_key, message, signature.clone())
     );
-    assert_eq!(message, deterministic_key_material(1).unwrap());
+    let material = deterministic_key_material(1).unwrap();
+    assert_eq!(&message[..material.len()], &material[..]);
+    assert!(message[material.len()..].iter().all(|&byte| byte == 0));
     assert!((FIXTURE_FIRST_LEAF..=FIXTURE_LAST_LEAF).contains(&signature.leaf_index()));
     public_key.verify(&message, &signature).unwrap();
 }
@@ -161,16 +163,21 @@ fn parallel_fixture_signers_match_sequential_ones_in_order() {
 fn fixture_signer_seeds_bind_one_message_and_avoid_full_keys() {
     let (first_message_key, _, _) = lean_fixture_signer(0, 0).unwrap();
     let (second_message_key, _, _) = lean_fixture_signer(0, 1).unwrap();
-    let full_key = lean_pq::xmss::SecretKey::from_seed(lean_full_key_seed(0).unwrap());
+    // A benchmark key over the fixture range: the specification's key takes hours to build.
+    let benchmark_key = lean_pq::xmss::SecretKey::pruned(
+        lean_benchmark_key_seed(0).unwrap(),
+        FIXTURE_FIRST_LEAF..=FIXTURE_LAST_LEAF,
+    )
+    .unwrap();
 
     assert_ne!(first_message_key, second_message_key);
-    assert_ne!(first_message_key, full_key.public_key());
+    assert_ne!(first_message_key, benchmark_key.public_key());
     assert_ne!(
-        lean_full_key_seed(0).unwrap(),
-        lean_full_key_seed(1).unwrap()
+        lean_benchmark_key_seed(0).unwrap(),
+        lean_benchmark_key_seed(1).unwrap()
     );
     assert_ne!(
-        lean_full_key_seed(0).unwrap(),
+        lean_benchmark_key_seed(0).unwrap(),
         deterministic_key_material(0).unwrap()
     );
 }

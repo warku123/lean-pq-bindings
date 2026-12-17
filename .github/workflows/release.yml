@@ -43,6 +43,10 @@ jobs:
             target: x64
     steps:
       - uses: actions/checkout@v4
+      # A Windows host cannot run the wrapper.
+      - name: Use the CPU tiers' rustc wrapper
+        if: runner.os != 'Windows'
+        run: echo "RUSTC_WRAPPER=$GITHUB_WORKSPACE/scripts/tier-rustc" >> "$GITHUB_ENV"
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSIONS }}
@@ -80,6 +84,10 @@ jobs:
             target: aarch64
     steps:
       - uses: actions/checkout@v4
+      # A Windows host cannot run the wrapper.
+      - name: Use the CPU tiers' rustc wrapper
+        if: runner.os != 'Windows'
+        run: echo "RUSTC_WRAPPER=$GITHUB_WORKSPACE/scripts/tier-rustc" >> "$GITHUB_ENV"
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSIONS }}
@@ -213,7 +221,11 @@ jobs:
             bundle_dir: x86_64-windows-gnu
     steps:
       - uses: actions/checkout@v4
+      # Linux builds link leanVM's proved leanSPHINCS and leanXMSS code (bindings/proved_sphincs):
+      # clang assembles it and LLVM 19+'s llvm-objcopy localizes it; rustup's llvm-tools has that one.
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools
       # cargo-zigbuild needs Zig 0.15.2 for cross-target Apple builds.
       - uses: mlugg/setup-zig@v2
         with:
@@ -457,7 +469,7 @@ jobs:
           path: nim-package
       - uses: jiro4989/setup-nim-action@v2
         with:
-          nim-version: 2.2.12
+          nim-version: 2.4.4
           repo-token: ${{ secrets.GITHUB_TOKEN }}
       # The images ship Rust under ~/.cargo, and macOS images also put rustup's shims in Homebrew's
       # bin. Remove both so the consumer builds with no Rust toolchain at all.
@@ -540,12 +552,19 @@ jobs:
             build_args: --cross-compile
     steps:
       - uses: actions/checkout@v4
+      # A Windows host cannot run the wrapper.
+      - name: Use the CPU tiers' rustc wrapper
+        if: runner.os != 'Windows'
+        run: echo "RUSTC_WRAPPER=$GITHUB_WORKSPACE/scripts/tier-rustc" >> "$GITHUB_ENV"
       - uses: actions/setup-node@v5
         with:
           node-version: "22"
           package-manager-cache: false
+      # Linux builds link leanVM's proved leanSPHINCS and leanXMSS code (bindings/proved_sphincs):
+      # clang assembles it and LLVM 19+'s llvm-objcopy localizes it; rustup's llvm-tools has that one.
       - uses: dtolnay/rust-toolchain@stable
         with:
+          components: llvm-tools
           targets: ${{ matrix.platform.target }}
       - if: endsWith(matrix.platform.target, '-musl')
         uses: mlugg/setup-zig@v2
@@ -801,7 +820,11 @@ jobs:
             rust_targets: x86_64-pc-windows-gnu
     steps:
       - uses: actions/checkout@v4
+      # Linux builds link leanVM's proved leanSPHINCS and leanXMSS code (bindings/proved_sphincs):
+      # clang assembles it and LLVM 19+'s llvm-objcopy localizes it; rustup's llvm-tools has that one.
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools
       - name: Add Rust target support
         run: rustup target add ${{ matrix.platform.rust_targets }}
       - if: runner.os == 'Linux'

@@ -1,9 +1,10 @@
 # lean-pq-bindings
 
 Language bindings for [leanVM](https://github.com/leanEthereum/leanVM)'s post-quantum signatures:
-stateful **leanXMSS**, stateless **leanSPHINCS**, and zkVM-backed recursive aggregation of both into
-one proof. Every binding wraps the safe Rust facade in [`bindings/rust`](bindings/rust/README.md),
-which pins leanVM by git revision and keeps the proving parameters internal.
+stateful **leanXMSS**, stateless **leanSPHINCS**, the consensus **VRF** tree, and zkVM-backed
+recursive aggregation of both signature schemes into one proof. Every binding wraps the safe Rust
+facade in [`bindings/rust`](bindings/rust/README.md), which pins leanVM by git revision and keeps
+the proving parameters internal.
 
 An encoded aggregate is leanVM's proof alone. Its claims, the (public key, message) pairs it proves,
 travel separately: a receiver decodes the proof together with the claims it expects, and decoding
@@ -21,7 +22,7 @@ at `X.Y.Z`. Prebuilt packages need no Rust toolchain.
 | [Java](bindings/java/README.md) 25 | `io.github.crate-crypto:lean-pq` on Maven Central | Linux x86_64/aarch64 (glibc 2.17+), macOS x86_64/arm64, Windows x86_64 |
 | [Go](bindings/go/README.md) ≥ 1.24 | `github.com/ethereum/lean-pq-bindings/bindings/go` | Linux amd64/arm64 (glibc), macOS amd64/arm64, Windows amd64 |
 | [Zig](bindings/zig/README.md) ≥ 0.16 | package attached to each GitHub release | Linux x86_64/aarch64 (glibc), macOS x86_64/aarch64, Windows x86_64 |
-| [Nim](bindings/nim/README.md) ≥ 2.2.12 | Nimble package `lean_pq` at tag `bindings/nim/vX.Y.Z` | Linux x86_64/aarch64 (glibc), macOS x86_64/arm64, Windows x86_64 (MinGW) |
+| [Nim](bindings/nim/README.md) ≥ 2.4.4 | Nimble package `lean_pq` at tag `bindings/nim/vX.Y.Z` | Linux x86_64/aarch64 (glibc), macOS x86_64/arm64, Windows x86_64 (MinGW) |
 | [Rust](bindings/rust/README.md) | `lean-pq` from this repository (git) | built from source |
 
 The x86_64 builds require a CPU with AVX2 and PCLMULQDQ.
@@ -125,10 +126,70 @@ lean-pq = { git = "https://github.com/ethereum/lean-pq-bindings.git", tag = "v0.
 ```
 <!-- x-release-please-end -->
 
+## Proving
+
+- Prebuilt packages hold the prover once per CPU tier and run the fastest one the CPU supports,
+  except the Python, Java and Node.js packages on Windows. A source build gets the tiers with
+  `RUSTC_WRAPPER` set to the repository's `scripts/tier-rustc` (the native build scripts set it
+  themselves; a Windows host cannot run it), or matches them with
+  `RUSTFLAGS="-C target-cpu=native"` on the proving machine.
+- `setup(threads)`, before the first aggregation or `warm_memory`, starts the prover with `threads`
+  threads (0: one per physical core); it fails above the machine's parallelism. Proofs run one at a
+  time per process.
+- `set_low_memory(true)` lowers the peak memory and slows proving, except on macOS on Apple
+  silicon, where it changes nothing. It is off by default.
+- When the build leaves a faster tier unused on this CPU, the first aggregation prints a warning on
+  stderr, which `LEANVM_TIER` set to the tier it names silences.
+- Except on Windows, the Rust code allocates with jemalloc. Memory returns to the kernel 12 seconds
+  after the last aggregation ends. An aggregation starting within those 12 seconds reuses it, and
+  the 12 seconds count again from its end.
+- `warm_memory(bytes)` prepares memory so that the next aggregation runs faster. The memory stays
+  until 12 seconds after that aggregation. Pass about that aggregation's peak memory. Warming more
+  than the free memory can get the process killed. It does nothing on Windows.
+
+The package version follows the API. `PROTOCOL_VERSION` (`protocolVersion()` and its equivalents)
+is separate: proofs and signatures interoperate only between packages with the same one.
+
+## Verified signatures on Linux
+
+Linux `x86_64` and `aarch64` libraries call the proved `leanSPHINCS` and `leanXMSS` machine code,
+which leanVM holds at the pinned revision (`formal/Bridge/rustc/asm/`); macOS and Windows builds run
+the Rust verifier. The proof is about exact instructions, and the final link can rewrite some of
+them: GNU `ld` rewrites the x86-64 GOT loads to `lea`, and `lld` rewrites AArch64 `adrp` and `add`
+pairs. `-Wl,--no-relax` stops both rewrites.
+
+Where this repository does the final link (`liblean_pq_native.so`, the Python wheels, the Node.js
+addons), the build script of `bindings/native`, `bindings/python` and `bindings/node` passes the flag
+for every Linux shared library. `LEAN_PQ_LINK_RELAX=allow` leaves it out, for a linker that rejects
+it, such as Zig's, which links the Java library for glibc 2.17: on `x86_64` it keeps the proved
+instructions anyway, on `aarch64` it can rewrite the `adrp` and `add` pairs. A program that links the
+static archive must pass the flag itself:
+
+- Go: set `CGO_LDFLAGS=-Wl,--no-relax`, or pass `-ldflags='-linkmode=external -extldflags=-Wl,--no-relax'`
+  ([Go](bindings/go/README.md#linking-on-linux)).
+- Zig: on `x86_64`, build in a release mode (`-Doptimize=ReleaseSafe`, `ReleaseFast` or
+  `ReleaseSmall`), which links with `lld`; on Linux `aarch64`, set `exe.use_lld = false` on the
+  executable.
+- Nim: nothing to do: `lean_pq/abi.nim` passes `-Wl,--no-relax` on Linux.
+- C, with `liblean_pq_native.a`: add `-Wl,--no-relax` to the link.
+- Rust, with `lean-pq` as a dependency: a dependency cannot set a link flag for the crate that uses
+  it, so add `rustflags = ["-C", "link-arg=-Wl,--no-relax"]` under
+  `[target.'cfg(target_os = "linux")']` in the final crate's `.cargo/config.toml`.
+
+Building on Linux needs `clang` and LLVM 19's `llvm-objcopy` to assemble and localize that code
+(`bindings/proved_sphincs`); Rust's `llvm-tools` component has the latter.
+
+The proved wrappers use about 20 KB of stack below the entry stack pointer (7 KB for leanXMSS).
+Proving an aggregate, and verifying one when decoding it, run on a thread of the library's own, so
+the caller's stack size does not matter to them; aggregation first verifies its raw signatures on
+the calling thread, which must then hold that budget.
+
 ## Build from source
 
 Clone the repository and follow each binding's README; every binding builds against the
-repository's pinned leanVM revision. Building needs Rust, plus the language toolchain:
+repository's pinned leanVM revision. Building needs Rust, plus the language toolchain. On Linux
+(`x86_64` and `aarch64`), building from source also needs `clang` and Rust's `llvm-tools` component
+(`rustup component add llvm-tools`):
 
 | Binding | Local build and test | Prerequisites |
 | --- | --- | --- |
@@ -137,13 +198,14 @@ repository's pinned leanVM revision. Building needs Rust, plus the language tool
 | [Java](bindings/java/README.md) | `gradle -p bindings/java test` | Rust, JDK 25, Gradle 9.1+ |
 | [Go](bindings/go/README.md) | stage the static archive (below), then `go test ./...` in `bindings/go` | Rust, Go 1.24+, cgo, Zig, `cargo-zigbuild` |
 | [Zig](bindings/zig/README.md) | stage the static archive (below), then `zig build test -Dnative-dir=…` in `bindings/zig` | Rust, Zig 0.16+, `cargo-zigbuild` |
-| [Nim](bindings/nim/README.md) | stage the static archive (below) in `bindings/nim/native/<target>`, then `nimble test` in `bindings/nim` | Rust, Nim 2.2.12+, `cargo-zigbuild` |
+| [Nim](bindings/nim/README.md) | stage the static archive (below) in `bindings/nim/native/<target>`, then `nimble test` in `bindings/nim` | Rust, Nim 2.4.4+, `cargo-zigbuild` |
 | [Rust](bindings/rust/README.md) | `cargo test --release -p lean-pq` | Rust |
 
 Go, Zig and Nim link a static archive for the build target. For Linux x86_64:
 
 ```sh
 rustup target add x86_64-unknown-linux-gnu
+rustup component add llvm-tools
 cargo install cargo-zigbuild --locked
 sh bindings/native/scripts/stage-static.sh x86_64-unknown-linux-gnu bindings/go/internal/native/linux_amd64
 ```
@@ -153,8 +215,9 @@ for each platform.
 
 Each binding uses a language-native wrapper around the Rust implementation. The internal
 [`bindings/native`](bindings/native/README.md) crate supplies a private C-shaped Rust ABI for
-managed wrappers: Java consumes it through the Foreign Function & Memory API, while Go, Zig and
-Nim link its static archive. It is not a separate, supported C binding.
+managed wrappers: Java consumes it through the Foreign Function & Memory API, while Go, Zig and Nim
+link its static archive.
+It is not a separate, supported C binding.
 
 ## Releases
 

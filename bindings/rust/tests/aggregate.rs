@@ -3,8 +3,10 @@
 
 use std::sync::LazyLock;
 
-use lean_pq::{aggregate, sphincs, xmss, Aggregate, Error, Message, MAX_CHILDREN};
-use lean_vm::AggregateError;
+use lean_pq::{
+    aggregate, aggregate_only, setup, sphincs, warm_memory, xmss, Aggregate, Error, Message,
+    MAX_CHILDREN,
+};
 
 /// Two signers, shared by every test so each key is generated once.
 struct Signers {
@@ -13,7 +15,7 @@ struct Signers {
 }
 
 static SIGNERS: LazyLock<Signers> = LazyLock::new(|| Signers {
-    xmss: xmss::SecretKey::from_seed([5; 32]),
+    xmss: xmss::SecretKey::pruned([5; 32], 0..=7).unwrap(),
     sphincs: sphincs::SecretKey::from_seed([6; 32]),
 });
 
@@ -21,8 +23,8 @@ static SIGNERS: LazyLock<Signers> = LazyLock::new(|| Signers {
 static LEAF: LazyLock<Aggregate> =
     LazyLock::new(|| aggregate(&[], &[xmss_input(FIRST, 0)], &[]).unwrap());
 
-const FIRST: Message = [0x11; 32];
-const SECOND: Message = [0x22; 32];
+const FIRST: Message = [0x11; 40];
+const SECOND: Message = [0x22; 40];
 
 /// Claim lists as `Aggregate::from_bytes` takes them.
 type XmssClaims<'a> = &'a [(xmss::PublicKey, Message)];
@@ -31,7 +33,8 @@ type SphincsClaims<'a> = &'a [(sphincs::PublicKey, Message)];
 fn xmss_input(message: Message, leaf_index: u32) -> (xmss::PublicKey, Message, xmss::Signature) {
     // A fresh leanXMSS signature of the message at the leaf index.
     let key = &SIGNERS.xmss;
-    (key.public_key(), message, key.sign(&message, leaf_index))
+    let signature = key.sign(&message, leaf_index).unwrap();
+    (key.public_key(), message, signature)
 }
 
 fn sphincs_input(message: Message) -> (sphincs::PublicKey, Message, sphincs::Signature) {
@@ -80,9 +83,44 @@ fn aggregates_both_schemes_recursively_and_round_trips() {
 }
 
 #[test]
+fn proves_only_the_claims_asked_for() {
+    let xmss_key = SIGNERS.xmss.public_key();
+    let sphincs_key = SIGNERS.sphincs.public_key();
+    // LEAF proves (key, FIRST); the raw signatures add (key, SECOND) under each scheme. Keep two of the three.
+    let only = aggregate_only(
+        &[&LEAF],
+        &[xmss_input(SECOND, 5)],
+        &[sphincs_input(SECOND)],
+        &[(xmss_key, SECOND), (xmss_key, FIRST), (xmss_key, SECOND)],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(only.xmss_claims(), [(xmss_key, FIRST), (xmss_key, SECOND)]);
+    assert_eq!(only.sphincs_claims(), Vec::new());
+    let bytes = only.to_bytes();
+    Aggregate::from_bytes(&bytes, &[(xmss_key, FIRST), (xmss_key, SECOND)], &[]).unwrap();
+    assert_eq!(
+        Aggregate::from_bytes(
+            &bytes,
+            &[(xmss_key, FIRST), (xmss_key, SECOND)],
+            &[(sphincs_key, SECOND)]
+        )
+        .unwrap_err(),
+        Error::AggregateRejected
+    );
+
+    // A claim the inputs do not cover.
+    let uncovered = aggregate_only(&[&LEAF], &[], &[], &[(xmss_key, SECOND)], &[]).unwrap_err();
+    assert!(
+        uncovered.to_string().contains("not covered by the inputs"),
+        "{uncovered}"
+    );
+}
+
+#[test]
 fn rejects_claims_the_proof_does_not_prove() {
     let xmss_key = SIGNERS.xmss.public_key();
-    // The same 32 bytes, read as a leanSPHINCS key.
+    // The same 40 bytes, read as a leanSPHINCS key.
     let as_sphincs = sphincs::PublicKey::from_bytes(&xmss_key.to_bytes()).unwrap();
     let bytes = LEAF.to_bytes();
     Aggregate::from_bytes(&bytes, &[(xmss_key, FIRST)], &[]).unwrap();
@@ -147,14 +185,70 @@ fn rejects_more_children_than_one_proof_recurses_over() {
 fn rejects_empty_input() {
     // Nothing to prove: no children, no raw signatures.
     let error = aggregate(&[], &[], &[]).unwrap_err();
-    assert_eq!(
-        error,
-        Error::Aggregation {
-            reason: AggregateError::InvalidInput("nothing to publish"),
-        }
-    );
-    // Bindings match on this prefix; the reason after it is upstream's wording.
+    assert!(matches!(error, Error::Aggregation { .. }), "{error:?}");
+    // Bindings match on this prefix; the reason after it is the prover's wording.
     assert!(error.to_string().starts_with("aggregation failed: "));
+}
+
+#[test]
+fn aggregates_and_decodes_from_a_thread_with_a_small_stack() {
+    // Proving and verifying the decoded proof run on threads of the library's own: the caller's
+    // stack holds the verification of the raw signatures, which needs more for leanSPHINCS.
+    let xmss = xmss_input(SECOND, 6);
+    let sphincs = sphincs_input(SECOND);
+    let cases = [
+        (64 << 10, vec![xmss], vec![]),
+        (96 << 10, vec![], vec![sphincs]),
+    ];
+    for (stack, xmss, sphincs) in cases {
+        let xmss_claims: Vec<_> = xmss
+            .iter()
+            .map(|(key, message, _)| (*key, *message))
+            .collect();
+        let sphincs_claims: Vec<_> = sphincs
+            .iter()
+            .map(|(key, message, _)| (*key, *message))
+            .collect();
+        std::thread::Builder::new()
+            .stack_size(stack)
+            .spawn(move || {
+                let bytes = aggregate(&[], &xmss, &sphincs).unwrap().to_bytes();
+                Aggregate::from_bytes(&bytes, &xmss_claims, &sphincs_claims).unwrap();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+}
+
+#[test]
+fn refused_calls_leave_the_thread_count_to_setup() {
+    // In a process of its own, where nothing started the pool.
+    const FRESH: &str = "LEAN_PQ_TEST_FRESH_PROCESS";
+    if std::env::var_os(FRESH).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "refused_calls_leave_the_thread_count_to_setup"])
+            .env(FRESH, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    if cfg!(unix) {
+        assert_eq!(
+            warm_memory(usize::MAX),
+            Err(Error::WarmMemory { bytes: usize::MAX })
+        );
+    }
+    let empty = aggregate(&[], &[], &[]).unwrap_err();
+    assert!(empty.to_string().contains("nothing to publish"), "{empty}");
+    let key = xmss::PublicKey::from_bytes(&[7; 40]).unwrap();
+    let uncovered = aggregate_only(&[], &[], &[], &[(key, FIRST)], &[]).unwrap_err();
+    assert!(
+        uncovered.to_string().contains("not covered by the inputs"),
+        "{uncovered}"
+    );
+    setup(1).unwrap();
 }
 
 #[test]
@@ -173,7 +267,7 @@ fn rejects_tampered_and_truncated_bytes() {
     let mut moved = bytes.clone();
     moved[8] ^= 1;
 
-    // Each fails, at decoding or at verification, against the proof's own claims.
+    // Each fails against the proof's own claims.
     for mutated in [&tampered[..], truncated, &moved[..]] {
         let error = Aggregate::from_bytes(mutated, &claims, &[]).unwrap_err();
         assert!(
@@ -181,12 +275,27 @@ fn rejects_tampered_and_truncated_bytes() {
             "{error:?}"
         );
     }
-    assert_eq!(
-        Aggregate::from_bytes(truncated, &claims, &[]).unwrap_err(),
-        Error::MalformedAggregate
-    );
-    assert_eq!(
-        Error::MalformedAggregate.to_string(),
-        "malformed aggregate: the bytes are not a leanVM aggregate proof"
-    );
+}
+
+#[test]
+fn warms_memory() {
+    warm_memory(1 << 20).unwrap();
+    warm_memory(0).unwrap();
+    if cfg!(unix) {
+        assert_eq!(
+            warm_memory(usize::MAX),
+            Err(Error::WarmMemory { bytes: usize::MAX })
+        );
+    }
+}
+
+#[test]
+fn rejects_more_threads_than_the_machine_runs() {
+    assert!(matches!(
+        setup(usize::MAX),
+        Err(Error::TooManyThreads {
+            threads: usize::MAX,
+            ..
+        })
+    ));
 }
