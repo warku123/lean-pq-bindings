@@ -52,16 +52,20 @@ type
   LpqSphincsSecretKey* {.importc: "lpq_sphincs_secret_key", header: lpqHeader,
     incompleteStruct.} = object
   LpqAggregate* {.importc: "lpq_aggregate", header: lpqHeader, incompleteStruct.} = object
+  LpqVrfKey* {.importc: "lpq_vrf_key", header: lpqHeader, incompleteStruct.} = object
 
 const
   LpqOk* = 0'i32
     ## Success.
   LpqError* = 1'i32
-    ## A checked error, or a signature that does not verify; `lpqLastError` has the message.
+    ## A checked error, or a signature or VRF proof that does not verify; `lpqLastError` has the
+    ## message.
   LpqPanic* = 2'i32
     ## The bridge caught a Rust panic.
 
-proc lpqSetup*(): int32 {.importc: "lpq_setup", header: lpqHeader.}
+proc lpqSetup*(threads: csize_t): int32 {.importc: "lpq_setup", header: lpqHeader.}
+proc lpqSetLowMemory*(on: int32) {.importc: "lpq_set_low_memory", header: lpqHeader.}
+proc lpqProtocolVersion*(): uint32 {.importc: "lpq_protocol_version", header: lpqHeader.}
 proc lpqLastError*(output: ptr LpqBuffer): int32 {.importc: "lpq_last_error", header: lpqHeader.}
 proc lpqBufferFree*(data: ptr byte, len: csize_t) {.importc: "lpq_buffer_free", header: lpqHeader.}
 
@@ -70,12 +74,21 @@ proc lpqXmssSecretKeyGenerate*(output: ptr ptr LpqXmssSecretKey): int32 {.
 proc lpqXmssSecretKeyFromBytes*(
   data: ptr byte, len: csize_t, output: ptr ptr LpqXmssSecretKey): int32 {.
   importc: "lpq_xmss_secret_key_from_bytes", header: lpqHeader.}
+proc lpqXmssSecretKeyFromSeedPruned*(
+  seed: ptr byte, seedLen: csize_t, first, last: uint32, output: ptr ptr LpqXmssSecretKey): int32 {.
+  importc: "lpq_xmss_secret_key_from_seed_pruned", header: lpqHeader.}
 proc lpqXmssSecretKeyToBytes*(key: ptr LpqXmssSecretKey, output: ptr LpqBuffer): int32 {.
   importc: "lpq_xmss_secret_key_to_bytes", header: lpqHeader.}
+proc lpqXmssSecretKeyCacheToBytes*(key: ptr LpqXmssSecretKey, output: ptr LpqBuffer): int32 {.
+  importc: "lpq_xmss_secret_key_cache_to_bytes", header: lpqHeader.}
+proc lpqXmssSecretKeyFromCacheBytes*(
+  seed: ptr byte, seedLen: csize_t, publicKey: ptr byte, publicKeyLen: csize_t,
+  cache: ptr byte, cacheLen: csize_t, output: ptr ptr LpqXmssSecretKey): int32 {.
+  importc: "lpq_xmss_secret_key_from_cache_bytes", header: lpqHeader.}
 proc lpqXmssSecretKeyPublicKey*(key: ptr LpqXmssSecretKey, output: ptr LpqBuffer): int32 {.
   importc: "lpq_xmss_secret_key_public_key", header: lpqHeader.}
-proc lpqXmssSecretKeyPrepare*(key: ptr LpqXmssSecretKey, leafIndex: uint32): int32 {.
-  importc: "lpq_xmss_secret_key_prepare", header: lpqHeader.}
+proc lpqXmssSecretKeyLeafIndices*(key: ptr LpqXmssSecretKey, first, last: ptr uint32): int32 {.
+  importc: "lpq_xmss_secret_key_leaf_indices", header: lpqHeader.}
 proc lpqXmssSecretKeySign*(
   key: ptr LpqXmssSecretKey, message: ptr byte, messageLen: csize_t, leafIndex: uint32,
   output: ptr LpqBuffer): int32 {.
@@ -116,6 +129,14 @@ proc lpqAggregateCreate*(
   sphincs: ptr byte, sphincsCount: csize_t,
   output: ptr ptr LpqAggregate): int32 {.
   importc: "lpq_aggregate_create", header: lpqHeader.}
+proc lpqAggregateCreateOnly*(
+  children: ptr ptr LpqAggregate, childCount: csize_t,
+  xmss: ptr byte, xmssCount: csize_t,
+  sphincs: ptr byte, sphincsCount: csize_t,
+  xmssClaims: ptr byte, xmssClaimCount: csize_t,
+  sphincsClaims: ptr byte, sphincsClaimCount: csize_t,
+  output: ptr ptr LpqAggregate): int32 {.
+  importc: "lpq_aggregate_create_only", header: lpqHeader.}
 proc lpqAggregateFromBytes*(
   data: ptr byte, len: csize_t,
   xmssClaims: ptr byte, xmssCount: csize_t,
@@ -130,3 +151,25 @@ proc lpqAggregateSphincsClaims*(aggregate: ptr LpqAggregate, output: ptr LpqBuff
   importc: "lpq_aggregate_sphincs_claims", header: lpqHeader.}
 proc lpqAggregateDestroy*(aggregate: ptr LpqAggregate) {.
   importc: "lpq_aggregate_destroy", header: lpqHeader.}
+
+proc lpqVrfKeyFromSeed*(
+  seed: ptr byte, seedLen: csize_t, output: ptr ptr LpqVrfKey): int32 {.
+  importc: "lpq_vrf_key_from_seed", header: lpqHeader.}
+proc lpqVrfKeyFromSeedPruned*(
+  seed: ptr byte, seedLen: csize_t, start, stop: uint32, output: ptr ptr LpqVrfKey): int32 {.
+  importc: "lpq_vrf_key_from_seed_pruned", header: lpqHeader.}
+proc lpqVrfKeyFromCacheBytes*(
+  seed: ptr byte, seedLen: csize_t, root: ptr byte, rootLen: csize_t, cache: ptr byte,
+  cacheLen: csize_t, output: ptr ptr LpqVrfKey): int32 {.
+  importc: "lpq_vrf_key_from_cache_bytes", header: lpqHeader.}
+proc lpqVrfKeyCacheToBytes*(key: ptr LpqVrfKey, output: ptr LpqBuffer): int32 {.
+  importc: "lpq_vrf_key_cache_to_bytes", header: lpqHeader.}
+proc lpqVrfKeyRoot*(key: ptr LpqVrfKey, output: ptr LpqBuffer): int32 {.
+  importc: "lpq_vrf_key_root", header: lpqHeader.}
+proc lpqVrfKeyProof*(key: ptr LpqVrfKey, slot: uint32, output: ptr LpqBuffer): int32 {.
+  importc: "lpq_vrf_key_proof", header: lpqHeader.}
+proc lpqVrfKeyDestroy*(key: ptr LpqVrfKey) {.
+  importc: "lpq_vrf_key_destroy", header: lpqHeader.}
+proc lpqVrfVerify*(
+  root: ptr byte, rootLen: csize_t, slot: uint64, proof: ptr byte, proofLen: csize_t): int32 {.
+  importc: "lpq_vrf_verify", header: lpqHeader.}

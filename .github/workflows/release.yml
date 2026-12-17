@@ -43,6 +43,10 @@ jobs:
             target: x64
     steps:
       - uses: actions/checkout@v4
+      # A Windows host cannot run the wrapper.
+      - name: Use the CPU tiers' rustc wrapper
+        if: runner.os != 'Windows'
+        run: echo "RUSTC_WRAPPER=$GITHUB_WORKSPACE/scripts/tier-rustc" >> "$GITHUB_ENV"
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSIONS }}
@@ -80,6 +84,10 @@ jobs:
             target: aarch64
     steps:
       - uses: actions/checkout@v4
+      # A Windows host cannot run the wrapper.
+      - name: Use the CPU tiers' rustc wrapper
+        if: runner.os != 'Windows'
+        run: echo "RUSTC_WRAPPER=$GITHUB_WORKSPACE/scripts/tier-rustc" >> "$GITHUB_ENV"
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSIONS }}
@@ -540,6 +548,10 @@ jobs:
             build_args: --cross-compile
     steps:
       - uses: actions/checkout@v4
+      # A Windows host cannot run the wrapper.
+      - name: Use the CPU tiers' rustc wrapper
+        if: runner.os != 'Windows'
+        run: echo "RUSTC_WRAPPER=$GITHUB_WORKSPACE/scripts/tier-rustc" >> "$GITHUB_ENV"
       - uses: actions/setup-node@v5
         with:
           node-version: "22"

@@ -1,15 +1,25 @@
-use lean_pq::{sphincs, xmss, Message};
+// jemalloc configured for proving.
+#[cfg(unix)]
+#[global_allocator]
+static ALLOCATOR: allocator::Jemalloc = allocator::Jemalloc;
+
+use lean_pq::{sphincs, vrf, xmss, Message};
 use pyo3::create_exception;
 use pyo3::exceptions::{PyException, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
-use pyo3::types::{PyBytes, PyType};
+use pyo3::types::{PyBytes, PyInt, PyType};
 use pyo3::wrap_pyfunction;
 
 create_exception!(py_lean_pq, LeanPqError, PyException);
 
 fn api_error(error: lean_pq::Error) -> PyErr {
-    LeanPqError::new_err(error.to_string())
+    match error {
+        lean_pq::Error::InvalidLength { .. }
+        | lean_pq::Error::InvalidXmssCache
+        | lean_pq::Error::InvalidVrfCache => PyValueError::new_err(error.to_string()),
+        _ => LeanPqError::new_err(error.to_string()),
+    }
 }
 
 fn fixed<const N: usize>(bytes: &[u8], name: &str) -> PyResult<[u8; N]> {
@@ -26,22 +36,18 @@ fn message(bytes: &[u8]) -> PyResult<Message> {
 }
 
 fn xmss_public_key(bytes: &[u8]) -> PyResult<xmss::PublicKey> {
-    fixed::<{ lean_pq::PUBLIC_KEY_LEN }>(bytes, "public key")?;
     xmss::PublicKey::from_bytes(bytes).map_err(api_error)
 }
 
 fn xmss_signature(bytes: &[u8]) -> PyResult<xmss::Signature> {
-    fixed::<{ xmss::SIGNATURE_LEN }>(bytes, "leanXMSS signature")?;
     xmss::Signature::from_bytes(bytes).map_err(api_error)
 }
 
 fn sphincs_public_key(bytes: &[u8]) -> PyResult<sphincs::PublicKey> {
-    fixed::<{ lean_pq::PUBLIC_KEY_LEN }>(bytes, "public key")?;
     sphincs::PublicKey::from_bytes(bytes).map_err(api_error)
 }
 
 fn sphincs_signature(bytes: &[u8]) -> PyResult<sphincs::Signature> {
-    fixed::<{ sphincs::SIGNATURE_LEN }>(bytes, "leanSPHINCS signature")?;
     sphincs::Signature::from_bytes(bytes).map_err(api_error)
 }
 
@@ -71,6 +77,22 @@ impl PyXmssSecretKey {
     }
 
     #[classmethod]
+    fn from_seed_pruned(
+        _cls: &Bound<'_, PyType>,
+        py: Python<'_>,
+        seed: &[u8],
+        first: xmss::LeafIndex,
+        last: xmss::LeafIndex,
+    ) -> PyResult<Self> {
+        let seed = fixed(seed, "seed")?;
+        Ok(Self {
+            inner: py
+                .detach(move || xmss::SecretKey::pruned(seed, first..=last))
+                .map_err(api_error)?,
+        })
+    }
+
+    #[classmethod]
     fn from_bytes(_cls: &Bound<'_, PyType>, py: Python<'_>, data: &[u8]) -> PyResult<Self> {
         Ok(Self {
             inner: py
@@ -79,8 +101,29 @@ impl PyXmssSecretKey {
         })
     }
 
+    #[classmethod]
+    fn from_cache_bytes(
+        _cls: &Bound<'_, PyType>,
+        py: Python<'_>,
+        seed: &[u8],
+        public_key: &[u8],
+        cache: &[u8],
+    ) -> PyResult<Self> {
+        let seed = fixed(seed, "seed")?;
+        let public_key = xmss_public_key(public_key)?;
+        Ok(Self {
+            inner: py
+                .detach(move || xmss::SecretKey::from_cache_bytes(seed, &public_key, cache))
+                .map_err(api_error)?,
+        })
+    }
+
     fn to_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
         PyBytes::new(py, &self.inner.to_bytes())
+    }
+
+    fn cache_to_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, &self.inner.cache_to_bytes())
     }
 
     #[getter]
@@ -88,8 +131,10 @@ impl PyXmssSecretKey {
         PyBytes::new(py, &self.inner.public_key().to_bytes())
     }
 
-    fn prepare(&self, py: Python<'_>, leaf_index: xmss::LeafIndex) {
-        py.detach(|| self.inner.prepare(leaf_index));
+    /// The first and the last leaf index the key signs at: every one unless pruned.
+    #[getter]
+    fn leaf_indices(&self) -> (xmss::LeafIndex, xmss::LeafIndex) {
+        self.inner.leaf_indices().into_inner()
     }
 
     fn sign<'py>(
@@ -99,7 +144,9 @@ impl PyXmssSecretKey {
         leaf_index: xmss::LeafIndex,
     ) -> PyResult<Bound<'py, PyBytes>> {
         let message = self::message(message)?;
-        let signature = py.detach(|| self.inner.sign(&message, leaf_index));
+        let signature = py
+            .detach(|| self.inner.sign(&message, leaf_index))
+            .map_err(api_error)?;
         Ok(PyBytes::new(py, &signature.to_bytes()))
     }
 }
@@ -151,6 +198,68 @@ impl PySphincsSecretKey {
     }
 }
 
+#[pyclass(name = "VrfKey", frozen, module = "py_lean_pq")]
+struct PyVrfKey {
+    inner: vrf::Key,
+}
+
+#[pymethods]
+impl PyVrfKey {
+    #[classmethod]
+    fn from_seed(_cls: &Bound<'_, PyType>, py: Python<'_>, seed: &[u8]) -> PyResult<Self> {
+        let seed = fixed(seed, "seed")?;
+        Ok(Self {
+            inner: py.detach(move || vrf::Key::new(seed)),
+        })
+    }
+
+    #[classmethod]
+    fn from_seed_pruned(
+        _cls: &Bound<'_, PyType>,
+        py: Python<'_>,
+        seed: &[u8],
+        start: vrf::Slot,
+        end: vrf::Slot,
+    ) -> PyResult<Self> {
+        let seed = fixed(seed, "seed")?;
+        Ok(Self {
+            inner: py
+                .detach(move || vrf::Key::pruned(seed, start..end))
+                .map_err(api_error)?,
+        })
+    }
+
+    #[classmethod]
+    fn from_cache_bytes(
+        _cls: &Bound<'_, PyType>,
+        py: Python<'_>,
+        seed: &[u8],
+        root: &[u8],
+        cache: &[u8],
+    ) -> PyResult<Self> {
+        let seed = fixed(seed, "seed")?;
+        let root = fixed(root, "root")?;
+        Ok(Self {
+            inner: py
+                .detach(move || vrf::Key::from_cache_bytes(seed, &root, cache))
+                .map_err(api_error)?,
+        })
+    }
+
+    fn cache_to_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, &self.inner.cache_to_bytes())
+    }
+
+    fn root<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, &self.inner.root())
+    }
+
+    fn proof<'py>(&self, py: Python<'py>, slot: vrf::Slot) -> PyResult<Bound<'py, PyBytes>> {
+        let proof = py.detach(|| self.inner.proof(slot)).map_err(api_error)?;
+        Ok(PyBytes::new(py, proof.as_flattened()))
+    }
+}
+
 #[pyclass(name = "Aggregate", frozen, module = "py_lean_pq")]
 struct PyAggregate {
     inner: lean_pq::Aggregate,
@@ -180,18 +289,7 @@ impl PyAggregate {
         xmss_claims: Vec<Claim>,
         sphincs_claims: Vec<Claim>,
     ) -> PyResult<Self> {
-        let xmss_claims = xmss_claims
-            .iter()
-            .map(|(public_key, message)| {
-                Ok((xmss_public_key(public_key)?, self::message(message)?))
-            })
-            .collect::<PyResult<Vec<_>>>()?;
-        let sphincs_claims = sphincs_claims
-            .iter()
-            .map(|(public_key, message)| {
-                Ok((sphincs_public_key(public_key)?, self::message(message)?))
-            })
-            .collect::<PyResult<Vec<_>>>()?;
+        let (xmss_claims, sphincs_claims) = claim_lists(&xmss_claims, &sphincs_claims)?;
         Ok(Self {
             inner: py
                 .detach(|| lean_pq::Aggregate::from_bytes(data, &xmss_claims, &sphincs_claims))
@@ -229,9 +327,24 @@ impl PyAggregate {
     }
 }
 
+/// When `on`, lower peak memory, slower proving. Off by default.
 #[pyfunction]
-fn setup(py: Python<'_>) {
-    py.detach(lean_pq::setup);
+fn set_low_memory(on: bool) {
+    lean_pq::set_low_memory(on);
+}
+
+#[pyfunction]
+#[pyo3(signature = (threads = None), text_signature = "(threads=0)")]
+fn setup(py: Python<'_>, threads: Option<&Bound<'_, PyInt>>) -> PyResult<()> {
+    let threads = match threads {
+        None => 0,
+        Some(threads) => threads.extract::<usize>().map_err(|_| {
+            PyValueError::new_err(format!(
+                "threads must be from 0 to the machine's parallelism, got {threads}"
+            ))
+        })?,
+    };
+    py.detach(|| lean_pq::setup(threads)).map_err(api_error)
 }
 
 #[pyfunction]
@@ -263,15 +376,45 @@ fn sphincs_verify(
 }
 
 #[pyfunction]
+fn vrf_verify(py: Python<'_>, root: &[u8], slot: u64, proof: &[u8]) -> PyResult<()> {
+    let root = fixed(root, "root")?;
+    let proof: [u8; vrf::PROOF_LEN] = fixed(proof, "proof")?;
+    let (nodes, _) = proof.as_chunks::<32>();
+    let proof: vrf::Proof = nodes.try_into().expect("a proof is 32 nodes");
+    py.detach(|| vrf::verify(&root, slot, &proof))
+        .map_err(api_error)
+}
+
+/// Claim lists, as `Aggregate::from_bytes` and `aggregate_only` take them.
+type Claims = (
+    Vec<(xmss::PublicKey, Message)>,
+    Vec<(sphincs::PublicKey, Message)>,
+);
+
+fn claim_lists(xmss_claims: &[Claim], sphincs_claims: &[Claim]) -> PyResult<Claims> {
+    let xmss_claims = xmss_claims
+        .iter()
+        .map(|(public_key, message)| Ok((xmss_public_key(public_key)?, self::message(message)?)))
+        .collect::<PyResult<Vec<_>>>()?;
+    let sphincs_claims = sphincs_claims
+        .iter()
+        .map(|(public_key, message)| Ok((sphincs_public_key(public_key)?, self::message(message)?)))
+        .collect::<PyResult<Vec<_>>>()?;
+    Ok((xmss_claims, sphincs_claims))
+}
+
+#[pyfunction]
 #[pyo3(
-    signature = (children = Vec::new(), xmss = Vec::new(), sphincs = Vec::new()),
-    text_signature = "(children=(), xmss=(), sphincs=())"
+    signature = (children = Vec::new(), xmss = Vec::new(), sphincs = Vec::new(), xmss_claims = None, sphincs_claims = None),
+    text_signature = "(children=(), xmss=(), sphincs=(), xmss_claims=None, sphincs_claims=None)"
 )]
 fn aggregate(
     py: Python<'_>,
     children: Vec<Bound<'_, PyAggregate>>,
     xmss: Vec<SignedMessage>,
     sphincs: Vec<SignedMessage>,
+    xmss_claims: Option<Vec<Claim>>,
+    sphincs_claims: Option<Vec<Claim>>,
 ) -> PyResult<PyAggregate> {
     let children = children
         .iter()
@@ -297,21 +440,39 @@ fn aggregate(
             ))
         })
         .collect::<PyResult<Vec<_>>>()?;
-    py.detach(|| lean_pq::aggregate(&children, &xmss, &sphincs))
-        .map(|inner| PyAggregate { inner })
-        .map_err(api_error)
+    // Either list asks for exactly those claims; the other, omitted, means none.
+    let only = if xmss_claims.is_none() && sphincs_claims.is_none() {
+        None
+    } else {
+        Some(claim_lists(
+            &xmss_claims.unwrap_or_default(),
+            &sphincs_claims.unwrap_or_default(),
+        )?)
+    };
+    py.detach(|| match &only {
+        None => lean_pq::aggregate(&children, &xmss, &sphincs),
+        Some((xmss_claims, sphincs_claims)) => {
+            lean_pq::aggregate_only(&children, &xmss, &sphincs, xmss_claims, sphincs_claims)
+        }
+    })
+    .map(|inner| PyAggregate { inner })
+    .map_err(api_error)
 }
 
 #[pymodule]
 fn py_lean_pq(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    module.add("PROTOCOL_VERSION", lean_pq::PROTOCOL_VERSION)?;
     module.add("LeanPqError", py.get_type::<LeanPqError>())?;
     module.add_class::<PyXmssSecretKey>()?;
     module.add_class::<PySphincsSecretKey>()?;
+    module.add_class::<PyVrfKey>()?;
     module.add_class::<PyAggregate>()?;
     module.add_function(wrap_pyfunction!(setup, module)?)?;
+    module.add_function(wrap_pyfunction!(set_low_memory, module)?)?;
     module.add_function(wrap_pyfunction!(xmss_verify, module)?)?;
     module.add_function(wrap_pyfunction!(sphincs_verify, module)?)?;
+    module.add_function(wrap_pyfunction!(vrf_verify, module)?)?;
     module.add_function(wrap_pyfunction!(aggregate, module)?)?;
     Ok(())
 }

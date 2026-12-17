@@ -16,16 +16,33 @@ fn native_abi_signs_verifies_and_aggregates() {
         .name("native-abi-test".to_owned())
         .stack_size(32 * 1024 * 1024)
         .spawn(|| unsafe {
-            assert_eq!(lpq_setup(), OK);
+            assert_eq!(lpq_setup(0), OK);
+            lpq_set_low_memory(0);
+            assert_eq!(lpq_protocol_version(), lean_pq::PROTOCOL_VERSION);
             let message = [42u8; 32];
             let other = [43u8; 32];
 
-            // leanXMSS
+            // leanXMSS: a pruned key over the leaf indices 4..=9; an empty range fails.
             let mut xmss_key = ptr::null_mut();
             assert_eq!(
-                lpq_xmss_secret_key_from_bytes([7; 32].as_ptr(), 32, &mut xmss_key),
+                lpq_xmss_secret_key_from_bytes([7; 32].as_ptr(), 31, &mut xmss_key),
+                ERROR
+            );
+            assert_eq!(
+                lpq_xmss_secret_key_from_seed_pruned([7; 32].as_ptr(), 32, 9, 4, &mut xmss_key),
+                ERROR
+            );
+            assert!(xmss_key.is_null());
+            assert_eq!(
+                lpq_xmss_secret_key_from_seed_pruned([7; 32].as_ptr(), 32, 4, 9, &mut xmss_key),
                 OK
             );
+            let (mut first, mut last) = (0, 0);
+            assert_eq!(
+                lpq_xmss_secret_key_leaf_indices(xmss_key, &mut first, &mut last),
+                OK
+            );
+            assert_eq!((first, last), (4, 9));
             let mut buffer = LpqBuffer::default();
             assert_eq!(lpq_xmss_secret_key_to_bytes(xmss_key, &mut buffer), OK);
             assert_eq!(take(buffer), [7; 32]);
@@ -33,14 +50,20 @@ fn native_abi_signs_verifies_and_aggregates() {
             assert_eq!(lpq_xmss_secret_key_public_key(xmss_key, &mut buffer), OK);
             let xmss_pk = take(buffer);
             assert_eq!(xmss_pk.len(), 32);
-            assert_eq!(lpq_xmss_secret_key_prepare(xmss_key, 5), OK);
+            // Just outside the range, the key does not sign.
             let mut buffer = LpqBuffer::default();
+            for outside in [3, 10] {
+                assert_eq!(
+                    lpq_xmss_secret_key_sign(xmss_key, message.as_ptr(), 32, outside, &mut buffer),
+                    ERROR
+                );
+            }
             assert_eq!(
                 lpq_xmss_secret_key_sign(xmss_key, message.as_ptr(), 32, 5, &mut buffer),
                 OK
             );
             let xmss_sig = take(buffer);
-            assert_eq!(xmss_sig.len(), 2404);
+            assert_eq!(xmss_sig.len(), lean_pq::xmss::SIGNATURE_LEN);
             assert_eq!(
                 lpq_xmss_verify(
                     xmss_pk.as_ptr(),
@@ -66,6 +89,48 @@ fn native_abi_signs_verifies_and_aggregates() {
             let mut error = LpqBuffer::default();
             assert_eq!(lpq_last_error(&mut error), OK);
             assert!(!take(error).is_empty());
+
+            // The key loads from its seed and its tree cache, and signs the same.
+            let mut buffer = LpqBuffer::default();
+            assert_eq!(
+                lpq_xmss_secret_key_cache_to_bytes(xmss_key, &mut buffer),
+                OK
+            );
+            let cache = take(buffer);
+            let mut loaded = ptr::null_mut();
+            assert_eq!(
+                lpq_xmss_secret_key_from_cache_bytes(
+                    [7; 32].as_ptr(),
+                    32,
+                    xmss_pk.as_ptr(),
+                    xmss_pk.len(),
+                    cache.as_ptr(),
+                    cache.len(),
+                    &mut loaded
+                ),
+                OK
+            );
+            let mut buffer = LpqBuffer::default();
+            assert_eq!(
+                lpq_xmss_secret_key_sign(loaded, message.as_ptr(), 32, 5, &mut buffer),
+                OK
+            );
+            assert_eq!(take(buffer), xmss_sig);
+            lpq_xmss_secret_key_destroy(loaded);
+            let mut rejected = ptr::null_mut();
+            assert_eq!(
+                lpq_xmss_secret_key_from_cache_bytes(
+                    [7; 32].as_ptr(),
+                    32,
+                    xmss_pk.as_ptr(),
+                    xmss_pk.len(),
+                    cache.as_ptr(),
+                    cache.len() - 1,
+                    &mut rejected
+                ),
+                ERROR
+            );
+            assert!(rejected.is_null());
             lpq_xmss_secret_key_destroy(xmss_key);
 
             // leanSPHINCS
@@ -103,7 +168,7 @@ fn native_abi_signs_verifies_and_aggregates() {
                 OK
             );
             let sphincs_sig = take(buffer);
-            assert_eq!(sphincs_sig.len(), 7740);
+            assert_eq!(sphincs_sig.len(), lean_pq::sphincs::SIGNATURE_LEN);
             assert_eq!(
                 lpq_sphincs_verify(
                     sphincs_pk.as_ptr(),
@@ -171,6 +236,53 @@ fn native_abi_signs_verifies_and_aggregates() {
             let mut buffer = LpqBuffer::default();
             assert_eq!(lpq_aggregate_sphincs_claims(decoded, &mut buffer), OK);
             assert_eq!(take(buffer), sphincs_claim);
+
+            // Re-aggregating it can keep only the leanXMSS claim.
+            let mut only = ptr::null_mut();
+            assert_eq!(
+                lpq_aggregate_create_only(
+                    &decoded,
+                    1,
+                    ptr::null(),
+                    0,
+                    ptr::null(),
+                    0,
+                    xmss_claim.as_ptr(),
+                    1,
+                    ptr::null(),
+                    0,
+                    &mut only
+                ),
+                OK
+            );
+            let mut buffer = LpqBuffer::default();
+            assert_eq!(lpq_aggregate_xmss_claims(only, &mut buffer), OK);
+            assert_eq!(take(buffer), xmss_claim);
+            let mut buffer = LpqBuffer::default();
+            assert_eq!(lpq_aggregate_sphincs_claims(only, &mut buffer), OK);
+            assert!(take(buffer).is_empty());
+            lpq_aggregate_destroy(only);
+
+            // A claim the inputs do not cover fails, and leaves no handle.
+            let uncovered = [&xmss_pk[..], &other].concat();
+            let mut rejected = ptr::null_mut();
+            assert_eq!(
+                lpq_aggregate_create_only(
+                    &decoded,
+                    1,
+                    ptr::null(),
+                    0,
+                    ptr::null(),
+                    0,
+                    uncovered.as_ptr(),
+                    1,
+                    ptr::null(),
+                    0,
+                    &mut rejected
+                ),
+                ERROR
+            );
+            assert!(rejected.is_null());
             lpq_aggregate_destroy(decoded);
 
             // The same proof against one claim short fails, and leaves no handle.
@@ -192,4 +304,141 @@ fn native_abi_signs_verifies_and_aggregates() {
         .expect("test thread starts")
         .join()
         .expect("test thread completes");
+}
+
+#[test]
+fn native_abi_signs_at_the_last_leaf_index() {
+    unsafe {
+        let message = [42u8; 32];
+        let mut key = ptr::null_mut();
+        assert_eq!(
+            lpq_xmss_secret_key_from_seed_pruned(
+                [7; 32].as_ptr(),
+                32,
+                u32::MAX - 1,
+                u32::MAX,
+                &mut key
+            ),
+            OK
+        );
+        let (mut first, mut last) = (0, 0);
+        assert_eq!(
+            lpq_xmss_secret_key_leaf_indices(key, &mut first, &mut last),
+            OK
+        );
+        assert_eq!((first, last), (u32::MAX - 1, u32::MAX));
+        let mut buffer = LpqBuffer::default();
+        assert_eq!(lpq_xmss_secret_key_public_key(key, &mut buffer), OK);
+        let public_key = take(buffer);
+        let mut buffer = LpqBuffer::default();
+        assert_eq!(
+            lpq_xmss_secret_key_sign(key, message.as_ptr(), 32, u32::MAX, &mut buffer),
+            OK
+        );
+        let signature = take(buffer);
+        assert_eq!(
+            lpq_xmss_verify(
+                public_key.as_ptr(),
+                32,
+                message.as_ptr(),
+                32,
+                signature.as_ptr(),
+                signature.len()
+            ),
+            OK
+        );
+        lpq_xmss_secret_key_destroy(key);
+    }
+}
+
+// Each call would hash the whole tree if it built the key before checking its arguments.
+#[test]
+fn native_abi_checks_a_whole_tree_key_before_building_it() {
+    unsafe {
+        let mut key = ptr::null_mut();
+        assert_eq!(lpq_xmss_secret_key_generate(ptr::null_mut()), ERROR);
+        assert_eq!(
+            lpq_xmss_secret_key_from_bytes([7; 32].as_ptr(), 32, ptr::null_mut()),
+            ERROR
+        );
+        assert_eq!(
+            lpq_xmss_secret_key_from_bytes([7; 33].as_ptr(), 33, &mut key),
+            ERROR
+        );
+        assert!(key.is_null());
+    }
+}
+
+#[test]
+fn native_abi_reveals_and_verifies_vrf_proofs() {
+    unsafe {
+        let seed = [9u8; 32];
+        let mut key = ptr::null_mut();
+        // The whole tree is the default; its seed is checked before any hashing.
+        assert_eq!(lpq_vrf_key_from_seed(seed.as_ptr(), 31, &mut key), ERROR);
+        assert_eq!(
+            lpq_vrf_key_from_seed_pruned(seed.as_ptr(), 32, 5, 5, &mut key),
+            ERROR
+        );
+        assert_eq!(
+            lpq_vrf_key_from_seed_pruned(seed.as_ptr(), 32, 100, 200, &mut key),
+            OK
+        );
+
+        let mut buffer = LpqBuffer::default();
+        assert_eq!(lpq_vrf_key_root(key, &mut buffer), OK);
+        let root = take(buffer);
+        let mut buffer = LpqBuffer::default();
+        assert_eq!(lpq_vrf_key_proof(key, 99, &mut buffer), ERROR);
+        assert_eq!(lpq_vrf_key_proof(key, 150, &mut buffer), OK);
+        let proof = take(buffer);
+        assert_eq!(proof.len(), lean_pq::vrf::PROOF_LEN);
+        let mut buffer = LpqBuffer::default();
+        assert_eq!(lpq_vrf_key_cache_to_bytes(key, &mut buffer), OK);
+        let cache = take(buffer);
+        lpq_vrf_key_destroy(key);
+
+        let mut key = ptr::null_mut();
+        assert_eq!(
+            lpq_vrf_key_from_cache_bytes(
+                seed.as_ptr(),
+                32,
+                [0; 32].as_ptr(),
+                32,
+                cache.as_ptr(),
+                cache.len(),
+                &mut key
+            ),
+            ERROR
+        );
+        assert_eq!(
+            lpq_vrf_key_from_cache_bytes(
+                seed.as_ptr(),
+                32,
+                root.as_ptr(),
+                32,
+                cache.as_ptr(),
+                cache.len(),
+                &mut key
+            ),
+            OK
+        );
+        let mut buffer = LpqBuffer::default();
+        assert_eq!(lpq_vrf_key_root(key, &mut buffer), OK);
+        assert_eq!(take(buffer), root);
+        lpq_vrf_key_destroy(key);
+
+        assert_eq!(
+            lpq_vrf_verify(root.as_ptr(), 32, 150, proof.as_ptr(), proof.len()),
+            OK
+        );
+        assert_eq!(
+            lpq_vrf_verify(root.as_ptr(), 32, 151, proof.as_ptr(), proof.len()),
+            ERROR
+        );
+        assert_eq!(
+            lpq_vrf_verify(root.as_ptr(), 32, 150, proof.as_ptr(), 32),
+            ERROR
+        );
+    }
 }

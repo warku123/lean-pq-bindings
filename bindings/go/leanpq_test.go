@@ -1,8 +1,11 @@
 package leanpq
 
 import (
+	"bytes"
+	"encoding/hex"
 	"reflect"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -14,11 +17,14 @@ func TestEncodingLengths(t *testing.T) {
 	if sphincsRecordLen != 7804 {
 		t.Fatalf("leanSPHINCS record length = %d, want 7804", sphincsRecordLen)
 	}
-	if got := len(XmssSignature{}); got != 2404 {
-		t.Fatalf("leanXMSS signature length = %d, want 2404", got)
+	if got := len(XmssSignature{}); got != 1556 {
+		t.Fatalf("leanXMSS signature length = %d, want 1556", got)
 	}
-	if xmssRecordLen != 2468 {
-		t.Fatalf("leanXMSS record length = %d, want 2468", xmssRecordLen)
+	if xmssRecordLen != 1620 {
+		t.Fatalf("leanXMSS record length = %d, want 1620", xmssRecordLen)
+	}
+	if got := len(VrfProof{}); got != 1024 {
+		t.Fatalf("VRF proof length = %d, want 1024", got)
 	}
 }
 
@@ -38,6 +44,17 @@ func TestSignAndVerify(t *testing.T) {
 	if XmssVerify(xmssPublicKey, other, xmssSignature) == nil {
 		t.Fatal("leanXMSS signature must not verify under another message")
 	}
+	first, last, err := xmssKey.LeafIndices()
+	if err != nil || first != 0 || last != 15 {
+		t.Fatalf("leanXMSS leaf indices = %d to %d (%v), want 0 to 15", first, last, err)
+	}
+	// The checked error, by its message: a caught panic is an error too.
+	if _, err := xmssKey.Sign(message, 16); err == nil || err.Error() != "leanpq: leanXMSS leaf index 16 is outside the key's range" {
+		t.Fatalf("a leanXMSS key must not sign outside its range: %v", err)
+	}
+	if _, err := XmssSecretKeyFromSeedPruned(bytes32(1), 8, 7); err == nil || err.Error() != "leanpq: leanXMSS leaf-index range from 8 to 7 is empty" {
+		t.Fatalf("an empty leanXMSS range must be rejected: %v", err)
+	}
 
 	sphincsKey := mustSphincsKey(t, bytes32(2))
 	sphincsPublicKey := mustSphincsPublicKey(t, sphincsKey)
@@ -53,6 +70,85 @@ func TestSignAndVerify(t *testing.T) {
 	}
 }
 
+func TestXmssSignsAcrossItsRangeOnly(t *testing.T) {
+	message := bytes32(0x42)
+	const last = 1<<32 - 1
+
+	// The last two leaf indices: the key signs at the last one, and not below its first.
+	key, err := XmssSecretKeyFromSeedPruned(bytes32(1), last-1, last)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer key.Close()
+	if first, end, err := key.LeafIndices(); err != nil || first != last-1 || end != last {
+		t.Fatalf("leanXMSS leaf indices = %d to %d (%v), want %d to %d", first, end, err, uint32(last-1), uint32(last))
+	}
+	signature, err := key.Sign(message, last)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := XmssVerify(mustXmssPublicKey(t, key), message, signature); err != nil {
+		t.Fatalf("leanXMSS signature at the last leaf index must verify: %v", err)
+	}
+	if _, err := key.Sign(message, last-2); err == nil || err.Error() != "leanpq: leanXMSS leaf index 4294967293 is outside the key's range" {
+		t.Fatalf("a leanXMSS key must not sign below its range: %v", err)
+	}
+
+	// A secret key of another length is refused before any hashing: 32 bytes would build the whole tree.
+	if _, err := XmssSecretKeyFromBytes(make([]byte, 31)); err == nil || err.Error() != "leanpq: leanXMSS secret key must be 32 bytes, got 31" {
+		t.Fatalf("a 31-byte leanXMSS secret key must be rejected: %v", err)
+	}
+}
+
+func TestXmssKeyLoadsFromItsTreeCache(t *testing.T) {
+	message := bytes32(7)
+	seed := bytes32(8)
+
+	key := mustXmssKey(t, seed)
+	cache, err := key.CacheBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	publicKey := mustXmssPublicKey(t, key)
+	loaded, err := XmssSecretKeyFromCacheBytes(seed, publicKey, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer loaded.Close()
+	if mustXmssPublicKey(t, loaded) != publicKey {
+		t.Fatal("loaded leanXMSS key must keep its public key")
+	}
+	if first, last, err := loaded.LeafIndices(); err != nil || first != 0 || last != 15 {
+		t.Fatalf("loaded leanXMSS leaf indices = %d to %d (%v), want 0 to 15", first, last, err)
+	}
+	want, err := key.Sign(message, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := loaded.Sign(message, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Fatal("loaded leanXMSS key must sign as the original")
+	}
+	if err := XmssVerify(publicKey, message, got); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := XmssSecretKeyFromCacheBytes(seed, publicKey, cache[1:]); err == nil {
+		t.Fatal("a cache of another length must be rejected")
+	}
+	tampered := append([]byte(nil), cache...)
+	tampered[len(tampered)-1] ^= 1
+	if _, err := XmssSecretKeyFromCacheBytes(seed, publicKey, tampered); err == nil {
+		t.Fatal("a tampered cache must be rejected")
+	}
+	otherKey := mustXmssPublicKey(t, mustXmssKey(t, bytes32(9)))
+	if _, err := XmssSecretKeyFromCacheBytes(seed, otherKey, cache); err == nil {
+		t.Fatal("a cache under another key's public key must be rejected")
+	}
+}
+
 func TestSecretKeysRoundTripThroughBytes(t *testing.T) {
 	message := bytes32(7)
 
@@ -61,7 +157,7 @@ func TestSecretKeysRoundTripThroughBytes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	restoredXmss, err := XmssSecretKeyFromBytes(encoded)
+	restoredXmss, err := XmssSecretKeyFromSeedPruned([32]byte(encoded), 0, 15)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,10 +200,134 @@ func TestSecretKeysRoundTripThroughBytes(t *testing.T) {
 	}
 }
 
-func TestAggregateRecursively(t *testing.T) {
-	if err := Setup(); err != nil {
+func TestVrf(t *testing.T) {
+	key, err := VrfKeyFromSeedPruned(bytes32(9), 100, 200)
+	if err != nil {
 		t.Fatal(err)
 	}
+	defer key.Close()
+	root, err := key.Root()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pinned across the bindings.
+	if got, want := hex.EncodeToString(root[:]), "c7e3eaa5a1af5e528e56beb589b4d1c579f5fb8939ddd7f6b1ce2141bc096b45"; got != want {
+		t.Fatalf("VRF root = %s, want %s", got, want)
+	}
+	proof, err := key.Proof(150)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := VrfVerify(root, 150, proof); err != nil {
+		t.Fatalf("VRF proof must verify: %v", err)
+	}
+	if VrfVerify(root, 151, proof) == nil {
+		t.Fatal("VRF proof must not verify at another slot")
+	}
+	for _, slot := range []uint32{100, 199} {
+		other, err := key.Proof(slot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := VrfVerify(root, uint64(slot), other); err != nil {
+			t.Fatalf("VRF proof for slot %d must verify: %v", slot, err)
+		}
+	}
+
+	for _, slot := range []uint32{99, 200} {
+		if _, err := key.Proof(slot); err == nil {
+			t.Fatalf("slot %d outside the range must be rejected", slot)
+		}
+	}
+	for _, slots := range [][2]uint32{{100, 100}, {200, 100}, {0, 1<<31 + 1}} {
+		if wrong, err := VrfKeyFromSeedPruned(bytes32(9), slots[0], slots[1]); err == nil {
+			wrong.Close()
+			t.Fatalf("VRF range %d..%d must be rejected", slots[0], slots[1])
+		}
+	}
+
+	key.Close()
+	if _, err := key.Proof(150); err == nil {
+		t.Fatal("a closed VRF key must be rejected")
+	}
+	if _, err := key.Root(); err == nil {
+		t.Fatal("a closed VRF key must be rejected")
+	}
+}
+
+func TestKeyCopiesShareTheNativeKey(t *testing.T) {
+	message := bytes32(0x42)
+	xmssKey := mustXmssKey(t, bytes32(1))
+	sphincsKey := mustSphincsKey(t, bytes32(2))
+	vrfKey, err := VrfKeyFromSeedPruned(bytes32(9), 100, 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	xmssCopy, sphincsCopy, vrfCopy := *xmssKey, *sphincsKey, *vrfKey
+	xmssKey.Close()
+	sphincsKey.Close()
+	vrfKey.Close()
+
+	_, xmssErr := xmssCopy.Sign(message, 0)
+	_, sphincsErr := sphincsCopy.Sign(message)
+	_, vrfErr := vrfCopy.Proof(150)
+	for _, check := range []struct {
+		kind string
+		err  error
+	}{{"leanXMSS secret key", xmssErr}, {"leanSPHINCS secret key", sphincsErr}, {"VRF key", vrfErr}} {
+		if check.err == nil || check.err.Error() != errClosed(check.kind).Error() {
+			t.Errorf("a copy of a closed %s must report it closed, got %v", check.kind, check.err)
+		}
+	}
+	xmssCopy.Close()
+	sphincsCopy.Close()
+	vrfCopy.Close()
+}
+
+func TestVrfKeyLoadsFromItsCache(t *testing.T) {
+	key, err := VrfKeyFromSeedPruned(bytes32(9), 100, 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer key.Close()
+	cache, err := key.CacheBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var root [32]byte
+	if _, err := hex.Decode(root[:], []byte("c7e3eaa5a1af5e528e56beb589b4d1c579f5fb8939ddd7f6b1ce2141bc096b45")); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := VrfKeyFromCacheBytes(bytes32(9), root, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer loaded.Close()
+	again, err := loaded.CacheBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(again, cache) {
+		t.Fatal("the VRF cache must round-trip")
+	}
+	proof, err := loaded.Proof(150)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := VrfVerify(root, 150, proof); err != nil {
+		t.Fatalf("a proof of the loaded VRF key must verify: %v", err)
+	}
+	if wrong, err := VrfKeyFromCacheBytes(bytes32(9), root, cache[:len(cache)-1]); err == nil {
+		wrong.Close()
+		t.Fatal("a truncated VRF cache must be rejected")
+	}
+	if wrong, err := VrfKeyFromCacheBytes(bytes32(9), [32]byte{}, cache); err == nil {
+		wrong.Close()
+		t.Fatal("a VRF cache must be rejected under another root")
+	}
+}
+
+func TestAggregateRecursively(t *testing.T) {
 	first := bytes32(0x11)
 	second := bytes32(0x22)
 	xmssKey := mustXmssKey(t, bytes32(5))
@@ -192,7 +412,41 @@ func TestAggregateRecursively(t *testing.T) {
 	if err != nil {
 		t.Fatalf("an aggregate must decode against its own claims: %v", err)
 	}
+
+	// Copies share one aggregate: a call taking both locks it once, and closing one closes both.
+	copied := *roundTrip
+	_, release, err := acquireAggregates([]*Aggregate{roundTrip, &copied})
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
 	roundTrip.Close()
+	if _, err := copied.Bytes(); err == nil || err.Error() != errClosed("aggregate").Error() {
+		t.Fatalf("a copy of a closed aggregate must report it closed, got %v", err)
+	}
+	copied.Close()
+
+	// Re-aggregating the root can keep only some of its claims, each one it covers.
+	only, err := AggregateSignaturesOnly([]*Aggregate{root}, nil, nil, expectedXmss[:1], nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer only.Close()
+	onlyXmss, err := only.XmssClaims()
+	if err != nil {
+		t.Fatal(err)
+	}
+	onlySphincs, err := only.SphincsClaims()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(onlyXmss, expectedXmss[:1]) || len(onlySphincs) != 0 {
+		t.Fatalf("claims = %x and %x, want %x and none", onlyXmss, onlySphincs, expectedXmss[:1])
+	}
+	if wrong, err := AggregateSignaturesOnly([]*Aggregate{root}, nil, nil, []Claim{{xmssPublicKey, bytes32(0x33)}}, nil); err == nil || !strings.Contains(err.Error(), "not covered by the inputs") {
+		wrong.Close()
+		t.Fatalf("a claim the inputs do not cover must be rejected, got %v", err)
+	}
 
 	wrongClaims := []struct {
 		name    string
@@ -229,15 +483,37 @@ func TestAggregateRecursively(t *testing.T) {
 	}
 }
 
+func TestRejectsEmptyAggregation(t *testing.T) {
+	if aggregate, err := AggregateSignatures(nil, nil, nil); err == nil {
+		aggregate.Close()
+		t.Fatal("an aggregation of nothing must fail")
+	}
+}
+
+func TestProtocolVersion(t *testing.T) {
+	if ProtocolVersion() < 1 {
+		t.Fatal("the protocol version starts at 1")
+	}
+}
+
+func TestSetupKeepsItsThreadCount(t *testing.T) {
+	if err := Setup(0); err != nil {
+		t.Fatal(err)
+	}
+	SetLowMemory(false)
+	if err := Setup(0); err != nil {
+		t.Fatalf("Setup must accept the running thread count again: %v", err)
+	}
+	if err := Setup(1); err == nil {
+		t.Fatal("Setup must reject another thread count once the prover runs")
+	}
+}
+
 func TestConcurrentNativeErrors(t *testing.T) {
 	// Ensure at least 2 OS threads for concurrent testing.
 	if old := runtime.GOMAXPROCS(0); old < 2 {
 		runtime.GOMAXPROCS(2)
 		defer runtime.GOMAXPROCS(old)
-	}
-
-	if err := Setup(); err != nil {
-		t.Fatal(err)
 	}
 
 	var workers sync.WaitGroup
@@ -260,10 +536,6 @@ func TestConcurrentNativeErrors(t *testing.T) {
 					t.Errorf("AggregateFromBytes error = %v, want %q", err, want)
 					return
 				}
-				if err := Setup(); err != nil {
-					t.Errorf("Setup: %v", err)
-					return
-				}
 			}
 		}()
 	}
@@ -271,9 +543,10 @@ func TestConcurrentNativeErrors(t *testing.T) {
 	workers.Wait()
 }
 
+// mustXmssKey returns the key of seed pruned to the leaf indices 0 to 15: the whole tree is too slow.
 func mustXmssKey(t *testing.T, seed [32]byte) *XmssSecretKey {
 	t.Helper()
-	key, err := XmssSecretKeyFromSeed(seed)
+	key, err := XmssSecretKeyFromSeedPruned(seed, 0, 15)
 	if err != nil {
 		t.Fatal(err)
 	}

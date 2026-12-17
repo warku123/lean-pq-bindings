@@ -53,6 +53,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      # A Windows host cannot run the wrapper.
+      - name: Use the CPU tiers' rustc wrapper
+        if: runner.os != 'Windows'
+        run: echo "RUSTC_WRAPPER=$GITHUB_WORKSPACE/scripts/tier-rustc" >> "$GITHUB_ENV"
 
       - uses: actions/setup-python@v5
         with:
@@ -249,6 +253,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # A Windows host cannot run the wrapper.
+      - name: Use the CPU tiers' rustc wrapper
+        if: runner.os != 'Windows'
+        run: echo "RUSTC_WRAPPER=$GITHUB_WORKSPACE/scripts/tier-rustc" >> "$GITHUB_ENV"
 
       - uses: actions/setup-node@v5
         with:

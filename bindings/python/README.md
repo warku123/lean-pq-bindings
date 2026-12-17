@@ -5,11 +5,12 @@ facade `lean-pq`:
 
 - **leanXMSS**: stateful hash-based signatures, `2^32` leaf indices per key.
 - **leanSPHINCS**: stateless hash-based signatures.
+- **VRF**: the consensus VRF tree.
 - **Aggregation**: a recursive proof that every listed public key signed its
   message. Aggregates can be combined into larger aggregates.
 
 Public keys and messages are 32 bytes. Signatures are plain fixed-length
-`bytes` (2404 for leanXMSS, 7740 for leanSPHINCS). Errors raise
+`bytes` (1556 for leanXMSS, 7740 for leanSPHINCS). Errors raise
 `LeanPqError`; a seed, message, public key, or signature of the wrong length
 raises `ValueError`. Key generation, signing, verification, aggregation, and
 aggregate decoding release the GIL.
@@ -32,77 +33,45 @@ The same library is published for Node.js (`@kevaundray/lean-pq` on npm), Java
 `zig fetch` package on each GitHub release); see the
 [repository README](https://github.com/ethereum/lean-pq-bindings#install).
 
-## leanXMSS
+## Sign and verify
 
 ```python
 import py_lean_pq as lpq
 
-key = lpq.XmssSecretKey.from_seed(b"\x01" * 32)  # or XmssSecretKey.generate()
 message = b"\x42" * 32
 
-key.prepare(5)  # optional: build the bottom tree for leaf 5 ahead of time
-signature = key.sign(message, 5)
-lpq.xmss_verify(key.public_key, message, signature)  # raises LeanPqError if invalid
-
-restored = lpq.XmssSecretKey.from_bytes(key.to_bytes())
-```
-
-leanXMSS keys are stateful: never sign two different messages at the same leaf
-index. Persist your own durable high-water leaf index alongside
-`XmssSecretKey.to_bytes()` (the key's seed, secret material) and advance it
-before publishing a signature.
-
-## leanSPHINCS
-
-A key is its 32-byte seed and signs at most `2^30` messages. Signing is
-deterministic.
+## Aggregate
 
 ```python
-key = lpq.SphincsSecretKey.from_seed(b"\x02" * 32)  # or SphincsSecretKey.generate()
-signature = key.sign(message)
-lpq.sphincs_verify(key.public_key, message, signature)
-
-restored = lpq.SphincsSecretKey.from_bytes(key.to_bytes())
-assert restored.public_key == key.public_key
-```
-
-## Aggregation
-
-`aggregate` proves raw `(public_key, message, signature)` tuples of either
-scheme together with up to 16 child aggregates. The result's claims are the
-union of its inputs' claims. Raw signatures are verified before proving.
-
-```python
-xmss_key = lpq.XmssSecretKey.from_seed(b"\x05" * 32)
-sphincs_key = lpq.SphincsSecretKey.from_seed(b"\x06" * 32)
-first, second = b"\x11" * 32, b"\x22" * 32
-
-left = lpq.aggregate(xmss=[(xmss_key.public_key, first, xmss_key.sign(first, 0))])
-right = lpq.aggregate(sphincs=[(sphincs_key.public_key, second, sphincs_key.sign(second))])
-root = lpq.aggregate(
-    children=[left, right],
-    xmss=[(xmss_key.public_key, second, xmss_key.sign(second, 1))],
+leaf = lpq.aggregate(
+    xmss=[(xmss_key.public_key, message, xmss_sig)],
+    sphincs=[(sphincs_key.public_key, message, sphincs_sig)],
 )
-
-# The encoding is the proof alone: send the claims alongside it, or let the
-# receiver rebuild the claims it expects.
+root = lpq.aggregate(children=[leaf])
 proof = root.to_bytes()
+
 received = lpq.Aggregate.from_bytes(proof, root.xmss_claims, root.sphincs_claims)
-assert received.sphincs_claims == [(sphincs_key.public_key, second)]
 ```
 
-Every `Aggregate` value has been proven or verified. `to_bytes()` encodes only
-the proof, not the claims. `Aggregate.from_bytes(data, xmss_claims=(),
-sphincs_claims=())` takes the `(public_key, message)` pairs the receiver
-expects and verifies the proof against exactly them: they may come in any
-order and a duplicate counts once, but a proof of any other claim set raises
-`LeanPqError`. `xmss_claims` and `sphincs_claims` return the claims as sorted
-lists of `(public_key, message)` tuples.
+- `aggregate(children=(), xmss=(), sphincs=())` verifies raw signatures before proving and takes at most 16 children. The result proves the union of their claims, or with `xmss_claims` or `sphincs_claims` exactly those claims, in any order, each one the inputs cover; an omitted list means none.
+- `to_bytes()` is the proof alone: send the claims alongside it, or let the receiver rebuild them.
+- `Aggregate.from_bytes(data, xmss_claims=(), sphincs_claims=())` accepts exactly those `(public_key, message)` claims, in any order, and raises `LeanPqError` otherwise. `xmss_claims` and `sphincs_claims` are sorted lists.
+- `setup` raises `LeanPqError` if the prover already runs with another thread count. See [Proving](../../README.md#proving).
+- A process forked after the prover started cannot aggregate: give `multiprocessing` the `spawn` or `forkserver` start method.
 
-`aggregate` and `Aggregate.from_bytes` build the aggregation guest on first
-use; call `setup()` to pay that cost earlier. It is safe to call repeatedly.
-Proving is serialized process-wide and takes seconds and over a gigabyte of
-memory.
+## VRF
+
+```python
+key = lpq.VrfKey.from_seed_pruned(b"\x03" * 32, 1000, 2000)  # a testnet range: from_seed(seed) is the whole tree
+root = key.root()  # 32 bytes, the validator's VRF root
+
+proof = key.proof(1500)  # 1024 bytes: the secret, then its leaf's 31 siblings
+lpq.vrf_verify(root, 1500, proof)  # raises LeanPqError if invalid
+```
+
+A key is a 32-byte seed. `VrfKey.from_seed(seed)` builds the `pq` specification's key, whose root, `compute_vrf_root(seed)`, depends on the seed alone; it hashes all `2^31` slots, which is slow, so keep its cache (below). `VrfKey.from_seed_pruned(seed, start, end)` builds a key over the slots `[start, end)` only, for testnets as in the example: its root is not the specification's, so keep the range with the seed. A proof costs about `3 sqrt(R)` hashes for `R` slots. A proof is 1024 bytes: the slot's secret, then its leaf's 31 siblings, which reveal no other secret. Range endpoints and slots passed to `proof` must fit an unsigned 32-bit integer; other integer values raise `OverflowError`. Within that domain, an empty range, a range past `2^31` and a slot outside the range raise `LeanPqError`.
+
+`cache_to_bytes()` encodes the key's cache, its range and cached layer (about `32 sqrt(R)` bytes, no secret), and `VrfKey.from_cache_bytes(seed, root, cache)` rebuilds the key from its seed and that cache without hashing the range. It raises `ValueError` if the cache is malformed or does not lead to `root`.
 
 ## Development
 

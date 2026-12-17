@@ -1,9 +1,61 @@
-use std::sync::Arc;
+// jemalloc configured for proving.
+#[cfg(unix)]
+#[global_allocator]
+static ALLOCATOR: allocator::Jemalloc = allocator::Jemalloc;
 
-use lean_pq::{sphincs, xmss, Message};
-use napi::bindgen_prelude::{AsyncTask, Buffer, Error, Result, Status, Task};
-use napi::Env;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{mpsc, Arc};
+use std::thread;
+
+use lean_pq::{sphincs, vrf, xmss, Message};
+use napi::bindgen_prelude::{AsyncTask, Buffer, Either, Error, Object, Result, Status, Task};
+use napi::{Env, JsDeferred};
 use napi_derive::napi;
+
+/// libuv calls `Task::compute` through a C callback, which Rust cannot unwind across.
+fn native_work<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
+    catch_unwind(AssertUnwindSafe(work)).map_err(|panic| {
+        let reason = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        Error::new(
+            Status::GenericFailure,
+            format!("lean-pq panicked: {reason}"),
+        )
+    })?
+}
+
+/// Runs `task` on a thread of its own and returns its promise, which rejects if the thread does
+/// not start.
+///
+/// Proving holds a thread for seconds, and building a VRF key over a range for up to minutes, while
+/// `AsyncTask`'s threads are libuv's pool, which Node's file, DNS and crypto work share.
+fn on_own_thread<T: Task + 'static>(env: &Env, mut task: T) -> Result<Object<'_>> {
+    let (deferred, promise) = env.create_deferred()?;
+    // A spawn that fails drops its closure: the thread receives the deferred once it runs, so
+    // that the deferred is still here to reject.
+    let (sender, receiver) = mpsc::channel::<JsDeferred<_, _>>();
+    let spawned = thread::Builder::new().spawn(move || {
+        let Ok(deferred) = receiver.recv() else {
+            return;
+        };
+        match native_work(|| task.compute()) {
+            Ok(output) => deferred.resolve(move |env| task.resolve(env, output)),
+            Err(error) => deferred.reject(error),
+        }
+    });
+    match spawned {
+        // The thread keeps the receiver until it holds the deferred.
+        Ok(_) => _ = sender.send(deferred),
+        Err(error) => deferred.reject(Error::new(
+            Status::GenericFailure,
+            format!("lean-pq cannot start a thread: {error}"),
+        )),
+    }
+    Ok(promise)
+}
 
 fn api_error(error: lean_pq::Error) -> Error {
     Error::new(Status::GenericFailure, error.to_string())
@@ -32,6 +84,18 @@ fn uint32(value: f64, what: &str) -> Result<u32> {
         Err(invalid_arg(format!(
             "{what} must be an integer in [0, {}], got {value}",
             u32::MAX
+        )))
+    }
+}
+
+/// Slots are `u64` in Rust; a JavaScript number is exact only up to `2^53 - 1`.
+fn uint53(value: f64, what: &str) -> Result<u64> {
+    const MAX: f64 = 9_007_199_254_740_991.0;
+    if value.fract() == 0.0 && (0.0..=MAX).contains(&value) {
+        Ok(value as u64)
+    } else {
+        Err(invalid_arg(format!(
+            "{what} must be an integer in [0, {MAX}], got {value}"
         )))
     }
 }
@@ -94,17 +158,27 @@ impl XmssSecretKey {
         self.inner.to_bytes().to_vec().into()
     }
 
+    /// The key's cache, without any secret: its range, then the lowest level of its tree it stores.
+    #[napi]
+    pub fn cache_to_bytes(&self) -> Buffer {
+        self.inner.cache_to_bytes().into()
+    }
+
     #[napi(getter)]
     pub fn public_key(&self) -> Buffer {
         self.inner.public_key().to_bytes().to_vec().into()
     }
 
-    #[napi(ts_return_type = "Promise<void>")]
-    pub fn prepare(&self, leaf_index: f64) -> AsyncTask<XmssPrepareTask> {
-        AsyncTask::new(XmssPrepareTask {
-            key: self.inner.clone(),
-            leaf_index,
-        })
+    /// The first leaf index the key signs at: 0 unless pruned.
+    #[napi(getter)]
+    pub fn first_leaf_index(&self) -> u32 {
+        *self.inner.leaf_indices().start()
+    }
+
+    /// The last leaf index the key signs at: `2^32 - 1` unless pruned.
+    #[napi(getter)]
+    pub fn last_leaf_index(&self) -> u32 {
+        *self.inner.leaf_indices().end()
     }
 
     #[napi(ts_return_type = "Promise<Buffer>")]
@@ -145,6 +219,31 @@ impl SphincsSecretKey {
 }
 
 #[napi]
+pub struct VrfKey {
+    inner: Arc<vrf::Key>,
+}
+
+#[napi]
+impl VrfKey {
+    #[napi]
+    pub fn root(&self) -> Buffer {
+        self.inner.root().to_vec().into()
+    }
+
+    /// Encodes the key's cache: its range and cached layer, no secret.
+    #[napi]
+    pub fn cache_to_bytes(&self) -> Buffer {
+        self.inner.cache_to_bytes().into()
+    }
+
+    #[napi]
+    pub fn proof(&self, slot: f64) -> Result<Buffer> {
+        let proof = self.inner.proof(uint32(slot, "slot")?).map_err(api_error)?;
+        Ok(proof.as_flattened().to_vec().into())
+    }
+}
+
+#[napi]
 pub struct Aggregate {
     inner: Arc<lean_pq::Aggregate>,
 }
@@ -181,67 +280,58 @@ impl Aggregate {
     }
 }
 
-pub struct SetupTask;
-
-impl Task for SetupTask {
-    type Output = ();
-    type JsValue = ();
-
-    fn compute(&mut self) -> Result<Self::Output> {
-        lean_pq::setup();
-        Ok(())
-    }
-
-    fn resolve(&mut self, _: Env, output: Self::Output) -> Result<Self::JsValue> {
-        Ok(output)
-    }
-}
-
 pub enum XmssKeySource {
     Random,
     Seed(Vec<u8>),
+    Pruned {
+        seed: Vec<u8>,
+        first: f64,
+        last: f64,
+    },
     Bytes(Vec<u8>),
+    Cache {
+        seed: Vec<u8>,
+        public_key: Vec<u8>,
+        cache: Vec<u8>,
+    },
 }
 
 pub struct XmssKeyTask {
     source: XmssKeySource,
 }
 
+/// A promise of a leanXMSS key: libuv's, or `on_own_thread`'s.
+type XmssKeyPromise<'env> = Either<AsyncTask<XmssKeyTask>, Object<'env>>;
+
 impl Task for XmssKeyTask {
     type Output = xmss::SecretKey;
     type JsValue = XmssSecretKey;
 
     fn compute(&mut self) -> Result<Self::Output> {
-        match &self.source {
+        native_work(|| match &self.source {
             XmssKeySource::Random => Ok(xmss::SecretKey::generate()),
             XmssKeySource::Seed(seed) => Ok(xmss::SecretKey::from_seed(bytes32(seed, "seed")?)),
+            XmssKeySource::Pruned { seed, first, last } => {
+                let leaf_indices = uint32(*first, "first")?..=uint32(*last, "last")?;
+                xmss::SecretKey::pruned(bytes32(seed, "seed")?, leaf_indices).map_err(api_error)
+            }
             XmssKeySource::Bytes(bytes) => xmss::SecretKey::from_bytes(bytes).map_err(api_error),
-        }
+            XmssKeySource::Cache {
+                seed,
+                public_key,
+                cache,
+            } => {
+                let public_key = xmss::PublicKey::from_bytes(public_key).map_err(api_error)?;
+                xmss::SecretKey::from_cache_bytes(bytes32(seed, "seed")?, &public_key, cache)
+                    .map_err(api_error)
+            }
+        })
     }
 
     fn resolve(&mut self, _: Env, output: Self::Output) -> Result<Self::JsValue> {
         Ok(XmssSecretKey {
             inner: Arc::new(output),
         })
-    }
-}
-
-pub struct XmssPrepareTask {
-    key: Arc<xmss::SecretKey>,
-    leaf_index: f64,
-}
-
-impl Task for XmssPrepareTask {
-    type Output = ();
-    type JsValue = ();
-
-    fn compute(&mut self) -> Result<Self::Output> {
-        self.key.prepare(uint32(self.leaf_index, "leaf index")?);
-        Ok(())
-    }
-
-    fn resolve(&mut self, _: Env, output: Self::Output) -> Result<Self::JsValue> {
-        Ok(output)
     }
 }
 
@@ -256,10 +346,12 @@ impl Task for XmssSignTask {
     type JsValue = Buffer;
 
     fn compute(&mut self) -> Result<Self::Output> {
-        let message = to_message(&self.message)?;
-        let leaf_index = uint32(self.leaf_index, "leaf index")?;
-        let signature = self.key.sign(&message, leaf_index);
-        Ok(signature.to_bytes().to_vec())
+        native_work(|| {
+            let message = to_message(&self.message)?;
+            let leaf_index = uint32(self.leaf_index, "leaf index")?;
+            let signature = self.key.sign(&message, leaf_index).map_err(api_error)?;
+            Ok(signature.to_bytes().to_vec())
+        })
     }
 
     fn resolve(&mut self, _: Env, output: Self::Output) -> Result<Self::JsValue> {
@@ -282,7 +374,7 @@ impl Task for SphincsKeyTask {
     type JsValue = SphincsSecretKey;
 
     fn compute(&mut self) -> Result<Self::Output> {
-        match &self.source {
+        native_work(|| match &self.source {
             SphincsKeySource::Random => Ok(sphincs::SecretKey::generate()),
             SphincsKeySource::Seed(seed) => {
                 Ok(sphincs::SecretKey::from_seed(bytes32(seed, "seed")?))
@@ -290,7 +382,7 @@ impl Task for SphincsKeyTask {
             SphincsKeySource::Bytes(bytes) => {
                 sphincs::SecretKey::from_bytes(bytes).map_err(api_error)
             }
-        }
+        })
     }
 
     fn resolve(&mut self, _: Env, output: Self::Output) -> Result<Self::JsValue> {
@@ -310,12 +402,68 @@ impl Task for SphincsSignTask {
     type JsValue = Buffer;
 
     fn compute(&mut self) -> Result<Self::Output> {
-        let signature = self.key.sign(&to_message(&self.message)?);
-        Ok(signature.to_bytes().to_vec())
+        native_work(|| {
+            let signature = self.key.sign(&to_message(&self.message)?);
+            Ok(signature.to_bytes().to_vec())
+        })
     }
 
     fn resolve(&mut self, _: Env, output: Self::Output) -> Result<Self::JsValue> {
         Ok(output.into())
+    }
+}
+
+pub enum VrfKeySource {
+    Whole,
+    Range { start: f64, end: f64 },
+    Cache { cache: Vec<u8>, root: Vec<u8> },
+}
+
+pub struct VrfKeyTask {
+    seed: Vec<u8>,
+    source: VrfKeySource,
+}
+
+impl Task for VrfKeyTask {
+    type Output = vrf::Key;
+    type JsValue = VrfKey;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        let seed = bytes32(&self.seed, "seed")?;
+        match &self.source {
+            VrfKeySource::Whole => Ok(vrf::Key::new(seed)),
+            VrfKeySource::Range { start, end } => {
+                let slots = uint32(*start, "start")?..uint32(*end, "end")?;
+                vrf::Key::pruned(seed, slots).map_err(api_error)
+            }
+            VrfKeySource::Cache { cache, root } => {
+                let root = bytes32(root, "root")?;
+                native_work(|| vrf::Key::from_cache_bytes(seed, &root, cache).map_err(api_error))
+            }
+        }
+    }
+
+    fn resolve(&mut self, _: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(VrfKey {
+            inner: Arc::new(output),
+        })
+    }
+}
+
+pub struct SetupTask {
+    threads: f64,
+}
+
+impl Task for SetupTask {
+    type Output = ();
+    type JsValue = ();
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        lean_pq::setup(uint32(self.threads, "threads")? as usize).map_err(api_error)
+    }
+
+    fn resolve(&mut self, _: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(output)
     }
 }
 
@@ -330,26 +478,7 @@ impl Task for AggregateFromBytesTask {
     type JsValue = Aggregate;
 
     fn compute(&mut self) -> Result<Self::Output> {
-        let xmss = self
-            .xmss
-            .iter()
-            .map(|claim| {
-                Ok((
-                    xmss::PublicKey::from_bytes(&claim.public_key).map_err(api_error)?,
-                    to_message(&claim.message)?,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let sphincs = self
-            .sphincs
-            .iter()
-            .map(|claim| {
-                Ok((
-                    sphincs::PublicKey::from_bytes(&claim.public_key).map_err(api_error)?,
-                    to_message(&claim.message)?,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let (xmss, sphincs) = claim_lists(&self.xmss, &self.sphincs)?;
         lean_pq::Aggregate::from_bytes(&self.data, &xmss, &sphincs).map_err(api_error)
     }
 
@@ -360,10 +489,40 @@ impl Task for AggregateFromBytesTask {
     }
 }
 
+/// Claim lists, as `Aggregate::from_bytes` and `aggregate_only` take them.
+type Claims = (
+    Vec<(xmss::PublicKey, Message)>,
+    Vec<(sphincs::PublicKey, Message)>,
+);
+
+fn claim_lists(xmss: &[RawClaim], sphincs: &[RawClaim]) -> Result<Claims> {
+    let xmss = xmss
+        .iter()
+        .map(|claim| {
+            Ok((
+                xmss::PublicKey::from_bytes(&claim.public_key).map_err(api_error)?,
+                to_message(&claim.message)?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let sphincs = sphincs
+        .iter()
+        .map(|claim| {
+            Ok((
+                sphincs::PublicKey::from_bytes(&claim.public_key).map_err(api_error)?,
+                to_message(&claim.message)?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((xmss, sphincs))
+}
+
 pub struct AggregateTask {
     children: Vec<Arc<lean_pq::Aggregate>>,
     xmss: Vec<RawSignedMessage>,
     sphincs: Vec<RawSignedMessage>,
+    /// The claims to prove, all covered ones if `None`.
+    only: Option<(Vec<RawClaim>, Vec<RawClaim>)>,
 }
 
 impl Task for AggregateTask {
@@ -394,7 +553,14 @@ impl Task for AggregateTask {
             })
             .collect::<Result<Vec<_>>>()?;
         let children = self.children.iter().map(Arc::as_ref).collect::<Vec<_>>();
-        lean_pq::aggregate(&children, &xmss, &sphincs).map_err(api_error)
+        match &self.only {
+            None => lean_pq::aggregate(&children, &xmss, &sphincs),
+            Some((xmss_claims, sphincs_claims)) => {
+                let (xmss_claims, sphincs_claims) = claim_lists(xmss_claims, sphincs_claims)?;
+                lean_pq::aggregate_only(&children, &xmss, &sphincs, &xmss_claims, &sphincs_claims)
+            }
+        }
+        .map_err(api_error)
     }
 
     fn resolve(&mut self, _: Env, output: Self::Output) -> Result<Self::JsValue> {
@@ -404,33 +570,87 @@ impl Task for AggregateTask {
     }
 }
 
-#[napi(ts_return_type = "Promise<void>")]
-pub fn setup() -> AsyncTask<SetupTask> {
-    AsyncTask::new(SetupTask)
-}
-
-#[napi(ts_return_type = "Promise<XmssSecretKey>")]
-pub fn generate_xmss_secret_key() -> AsyncTask<XmssKeyTask> {
-    AsyncTask::new(XmssKeyTask {
-        source: XmssKeySource::Random,
-    })
-}
-
-#[napi(ts_return_type = "Promise<XmssSecretKey>")]
-pub fn xmss_secret_key_from_seed(seed: Buffer) -> AsyncTask<XmssKeyTask> {
-    AsyncTask::new(XmssKeyTask {
-        source: XmssKeySource::Seed(seed.to_vec()),
-    })
-}
-
-#[napi(ts_return_type = "Promise<XmssSecretKey>")]
-pub fn xmss_secret_key_from_bytes(data: Buffer) -> AsyncTask<XmssKeyTask> {
-    AsyncTask::new(XmssKeyTask {
-        source: XmssKeySource::Bytes(data.to_vec()),
-    })
-}
-
+/// Proofs and signatures are compatible only between builds with the same protocol version.
 #[napi]
+pub const PROTOCOL_VERSION: u32 = lean_pq::PROTOCOL_VERSION;
+
+/// When `on`, lower peak memory, slower proving. Off by default.
+#[napi]
+pub fn set_low_memory(on: bool) {
+    lean_pq::set_low_memory(on);
+}
+
+#[napi(ts_return_type = "Promise<void>")]
+pub fn setup(env: &Env, threads: Option<f64>) -> Result<Object<'_>> {
+    on_own_thread(
+        env,
+        SetupTask {
+            threads: threads.unwrap_or(0.0),
+        },
+    )
+}
+
+#[napi(ts_return_type = "Promise<XmssSecretKey>")]
+pub fn generate_xmss_secret_key(env: &Env) -> Result<XmssKeyPromise<'_>> {
+    xmss_key(env, XmssKeySource::Random)
+}
+
+#[napi(ts_return_type = "Promise<XmssSecretKey>")]
+pub fn xmss_secret_key_from_seed(env: &Env, seed: Buffer) -> Result<XmssKeyPromise<'_>> {
+    xmss_key(env, XmssKeySource::Seed(seed.to_vec()))
+}
+
+#[napi(ts_return_type = "Promise<XmssSecretKey>")]
+pub fn xmss_secret_key_from_seed_pruned(
+    env: &Env,
+    seed: Buffer,
+    first: f64,
+    last: f64,
+) -> Result<XmssKeyPromise<'_>> {
+    let seed = seed.to_vec();
+    xmss_key(env, XmssKeySource::Pruned { seed, first, last })
+}
+
+#[napi(ts_return_type = "Promise<XmssSecretKey>")]
+pub fn xmss_secret_key_from_bytes(env: &Env, data: Buffer) -> Result<XmssKeyPromise<'_>> {
+    xmss_key(env, XmssKeySource::Bytes(data.to_vec()))
+}
+
+#[napi(ts_return_type = "Promise<XmssSecretKey>")]
+pub fn xmss_secret_key_from_cache_bytes(
+    env: &Env,
+    seed: Buffer,
+    public_key: Buffer,
+    cache: Buffer,
+) -> Result<XmssKeyPromise<'_>> {
+    let source = XmssKeySource::Cache {
+        seed: seed.to_vec(),
+        public_key: public_key.to_vec(),
+        cache: cache.to_vec(),
+    };
+    xmss_key(env, source)
+}
+
+/// A key from `source`: on a thread of its own to build a tree from its seed, which hashes every
+/// one-time key of the range, and on libuv's pool otherwise, as for a cache or a seed of the wrong
+/// length.
+fn xmss_key(env: &Env, source: XmssKeySource) -> Result<XmssKeyPromise<'_>> {
+    let builds_tree = match &source {
+        XmssKeySource::Random => true,
+        XmssKeySource::Seed(seed)
+        | XmssKeySource::Bytes(seed)
+        | XmssKeySource::Pruned { seed, .. } => seed.len() == xmss::SEED_LEN,
+        XmssKeySource::Cache { .. } => false,
+    };
+    let task = XmssKeyTask { source };
+    if builds_tree {
+        on_own_thread(env, task).map(Either::B)
+    } else {
+        Ok(Either::A(AsyncTask::new(task)))
+    }
+}
+
+#[napi(catch_unwind)]
 pub fn xmss_verify(public_key: Buffer, message: Buffer, signature: Buffer) -> Result<()> {
     let public_key = xmss::PublicKey::from_bytes(&public_key).map_err(api_error)?;
     let signature = xmss::Signature::from_bytes(&signature).map_err(api_error)?;
@@ -460,7 +680,7 @@ pub fn sphincs_secret_key_from_bytes(data: Buffer) -> AsyncTask<SphincsKeyTask> 
     })
 }
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn sphincs_verify(public_key: Buffer, message: Buffer, signature: Buffer) -> Result<()> {
     let public_key = sphincs::PublicKey::from_bytes(&public_key).map_err(api_error)?;
     let signature = sphincs::Signature::from_bytes(&signature).map_err(api_error)?;
@@ -469,28 +689,106 @@ pub fn sphincs_verify(public_key: Buffer, message: Buffer, signature: Buffer) ->
         .map_err(api_error)
 }
 
-#[napi(ts_return_type = "Promise<Aggregate>")]
-pub fn aggregate_from_bytes(
-    data: Buffer,
-    xmss: Vec<Claim>,
-    sphincs: Vec<Claim>,
-) -> AsyncTask<AggregateFromBytesTask> {
-    AsyncTask::new(AggregateFromBytesTask {
-        data: data.to_vec(),
-        xmss: xmss.into_iter().map(RawClaim::from).collect(),
-        sphincs: sphincs.into_iter().map(RawClaim::from).collect(),
+#[napi(ts_return_type = "Promise<VrfKey>")]
+pub fn vrf_key_from_seed(env: &Env, seed: Buffer) -> Result<Object<'_>> {
+    on_own_thread(
+        env,
+        VrfKeyTask {
+            seed: seed.to_vec(),
+            source: VrfKeySource::Whole,
+        },
+    )
+}
+
+#[napi(ts_return_type = "Promise<VrfKey>")]
+pub fn vrf_key_from_seed_pruned(
+    env: &Env,
+    seed: Buffer,
+    start: f64,
+    end: f64,
+) -> Result<Object<'_>> {
+    on_own_thread(
+        env,
+        VrfKeyTask {
+            seed: seed.to_vec(),
+            source: VrfKeySource::Range { start, end },
+        },
+    )
+}
+
+#[napi(ts_return_type = "Promise<VrfKey>")]
+pub fn vrf_key_from_cache_bytes(
+    seed: Buffer,
+    root: Buffer,
+    cache: Buffer,
+) -> AsyncTask<VrfKeyTask> {
+    AsyncTask::new(VrfKeyTask {
+        seed: seed.to_vec(),
+        source: VrfKeySource::Cache {
+            cache: cache.to_vec(),
+            root: root.to_vec(),
+        },
     })
 }
 
+#[napi(catch_unwind)]
+pub fn vrf_verify(root: Buffer, slot: f64, proof: Buffer) -> Result<()> {
+    let root = bytes32(&root, "root")?;
+    let slot = uint53(slot, "slot")?;
+    let proof: &[u8; vrf::PROOF_LEN] = proof.as_ref().try_into().map_err(|_| {
+        invalid_arg(format!(
+            "proof must be {} bytes, got {}",
+            vrf::PROOF_LEN,
+            proof.len()
+        ))
+    })?;
+    let (nodes, _) = proof.as_chunks::<32>();
+    let proof: vrf::Proof = nodes.try_into().expect("a proof is 32 nodes");
+    vrf::verify(&root, slot, &proof).map_err(api_error)
+}
+
 #[napi(ts_return_type = "Promise<Aggregate>")]
-pub fn aggregate(
+pub fn aggregate_from_bytes(
+    env: &Env,
+    data: Buffer,
+    xmss: Vec<Claim>,
+    sphincs: Vec<Claim>,
+) -> Result<Object<'_>> {
+    on_own_thread(
+        env,
+        AggregateFromBytesTask {
+            data: data.to_vec(),
+            xmss: xmss.into_iter().map(RawClaim::from).collect(),
+            sphincs: sphincs.into_iter().map(RawClaim::from).collect(),
+        },
+    )
+}
+
+#[napi(ts_return_type = "Promise<Aggregate>")]
+pub fn aggregate<'env>(
+    env: &'env Env,
     children: Vec<&Aggregate>,
     xmss: Vec<SignedMessage>,
     sphincs: Vec<SignedMessage>,
-) -> AsyncTask<AggregateTask> {
-    AsyncTask::new(AggregateTask {
-        children: children.iter().map(|child| child.inner.clone()).collect(),
-        xmss: xmss.into_iter().map(RawSignedMessage::from).collect(),
-        sphincs: sphincs.into_iter().map(RawSignedMessage::from).collect(),
-    })
+    only_xmss: Option<Vec<Claim>>,
+    only_sphincs: Option<Vec<Claim>>,
+) -> Result<Object<'env>> {
+    let raw = |claims: Option<Vec<Claim>>| {
+        claims
+            .unwrap_or_default()
+            .into_iter()
+            .map(RawClaim::from)
+            .collect()
+    };
+    let only = (only_xmss.is_some() || only_sphincs.is_some())
+        .then(|| (raw(only_xmss), raw(only_sphincs)));
+    on_own_thread(
+        env,
+        AggregateTask {
+            children: children.iter().map(|child| child.inner.clone()).collect(),
+            xmss: xmss.into_iter().map(RawSignedMessage::from).collect(),
+            sphincs: sphincs.into_iter().map(RawSignedMessage::from).collect(),
+            only,
+        },
+    )
 }

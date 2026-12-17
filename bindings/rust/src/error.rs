@@ -2,16 +2,12 @@
 
 use std::fmt;
 
-#[cfg(feature = "aggregation")]
-use lean_vm::AggregateError;
-
+use crate::vrf::Slot;
 use crate::xmss::LeafIndex;
 
 /// Why a lean-pq operation failed.
 ///
-/// Every variant carries the values a caller needs to log or act on the failure.
-///
-/// Each message is self-contained: it already includes the upstream reason.
+/// Each message is self-contained: it includes the underlying reason.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
@@ -26,6 +22,27 @@ pub enum Error {
         actual: usize,
     },
 
+    /// A pruned leanXMSS key was asked for over an empty range of leaf indices.
+    #[error("leanXMSS leaf-index range from {first} to {last} is empty")]
+    InvalidXmssRange {
+        /// The range's first leaf index.
+        first: LeafIndex,
+        /// The range's last leaf index.
+        last: LeafIndex,
+    },
+
+    /// Bytes handed to [`SecretKey::from_cache_bytes`](crate::xmss::SecretKey::from_cache_bytes)
+    /// are not this key's tree cache: a wrong length, or nodes that do not match its public key.
+    #[error("not this leanXMSS key's tree cache")]
+    InvalidXmssCache,
+
+    /// A leanXMSS signature was asked for outside the key's range.
+    #[error("leanXMSS leaf index {leaf_index} is outside the key's range")]
+    XmssLeafIndex {
+        /// The leaf index.
+        leaf_index: LeafIndex,
+    },
+
     /// A leanXMSS signature does not verify.
     #[error("leanXMSS signature at leaf index {leaf_index} does not verify")]
     XmssVerify {
@@ -37,8 +54,53 @@ pub enum Error {
     #[error("leanSPHINCS signature does not verify")]
     SphincsVerify,
 
+    /// A VRF range is empty or ends past `2^31`.
+    #[error("VRF range {start}..{end} is empty or ends past 2^31")]
+    InvalidVrfRange {
+        /// The range's first slot.
+        start: Slot,
+        /// One past the range's last slot.
+        end: Slot,
+    },
+
+    /// Bytes handed to [`Key::from_cache_bytes`](crate::vrf::Key::from_cache_bytes) are not this
+    /// key's cache: malformed, or not leading to its root.
+    #[error("not this VRF key's cache")]
+    InvalidVrfCache,
+
+    /// A VRF proof was asked for outside the key's range.
+    #[error("VRF slot {slot} is outside the key's range")]
+    VrfSlot {
+        /// The slot.
+        slot: Slot,
+    },
+
+    /// A VRF proof does not open.
+    #[error("VRF proof for slot {slot} does not open under the root")]
+    VrfVerify {
+        /// The slot the proof was checked at.
+        slot: u64,
+    },
+
+    /// The prover already runs with another thread count.
+    #[error("the prover already started with {running} threads, not {threads} (0: one per physical core)")]
+    SetupThreads {
+        /// The thread count it started with.
+        running: usize,
+        /// The thread count asked for.
+        threads: usize,
+    },
+
+    /// More threads were asked for than the machine runs in parallel.
+    #[error("{threads} prover threads asked for, but this machine runs at most {max} in parallel")]
+    TooManyThreads {
+        /// The thread count asked for.
+        threads: usize,
+        /// The machine's parallelism.
+        max: usize,
+    },
+
     /// A raw leanXMSS signature handed to aggregation does not verify.
-    #[cfg(feature = "aggregation")]
     #[error("leanXMSS input {index} (leaf index {leaf_index}) does not verify")]
     InvalidXmssInput {
         /// Position of the input in the leanXMSS list.
@@ -48,7 +110,6 @@ pub enum Error {
     },
 
     /// A raw leanSPHINCS signature handed to aggregation does not verify.
-    #[cfg(feature = "aggregation")]
     #[error("leanSPHINCS input {index} does not verify")]
     InvalidSphincsInput {
         /// Position of the input in the leanSPHINCS list.
@@ -56,7 +117,6 @@ pub enum Error {
     },
 
     /// One aggregation was given more children than one proof can recurse over.
-    #[cfg(feature = "aggregation")]
     #[error("aggregation takes at most {max} children, got {count}")]
     TooManyChildren {
         /// The number of children supplied.
@@ -65,26 +125,26 @@ pub enum Error {
         max: usize,
     },
 
-    /// The prover could not produce an aggregate.
+    /// The prover refused to aggregate, and says why.
     ///
     /// Empty input and too many signers for one proof both land here.
     #[error("aggregation failed: {reason}")]
-    #[cfg(feature = "aggregation")]
     Aggregation {
-        /// The upstream failure.
-        reason: AggregateError,
+        /// The prover's reason.
+        reason: String,
     },
 
-    /// Bytes handed to [`Aggregate::from_bytes`](crate::Aggregate::from_bytes) are not an
-    /// encoded leanVM aggregate proof.
+    /// The bytes do not start with an aggregate proof's deferred claim. A damaged proof past it is [`Error::AggregateRejected`].
     #[error("malformed aggregate: the bytes are not a leanVM aggregate proof")]
-    #[cfg(feature = "aggregation")]
     MalformedAggregate,
 
     /// An aggregate proof does not prove the claims it was checked against.
     #[error("the aggregate does not prove the given claims")]
-    #[cfg(feature = "aggregation")]
     AggregateRejected,
+
+    /// The process was forked while or after its parent started the prover or built the aggregation guest.
+    #[error("this process was forked while or after its parent started the prover or built its guest: prove in the parent, or in a process started without forking")]
+    ForkedAfterSetup,
 }
 
 /// A fixed-length byte encoding this crate decodes.
@@ -97,7 +157,7 @@ pub enum Encoding {
     XmssPublicKey,
     /// A 32-byte leanXMSS secret key, its seed.
     XmssSecretKey,
-    /// A 2404-byte leanXMSS signature.
+    /// A 1556-byte leanXMSS signature.
     XmssSignature,
     /// A 32-byte leanSPHINCS public key.
     SphincsPublicKey,

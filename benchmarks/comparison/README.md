@@ -68,10 +68,11 @@ The option is disabled by default for local runs because preparing the child
 proofs is slow.
 
 Key generation is always part of this runner. It times
-`xmss::SecretKey::from_seed` for one key beside Lighthouse BLS key generation
-and reports the serialized key size. A leanXMSS key covers `2^32` leaf indices
-and serializes to its 32-byte seed; key generation builds only its top tree,
-and each bottom tree is built the first time the key signs in it. The large
+`xmss::SecretKey::pruned` for one key over `BENCHMARK_FIRST_LEAF..=BENCHMARK_LAST_LEAF`
+(`2^16` leaf indices) beside Lighthouse BLS key generation and reports the
+serialized key size. A leanXMSS key serializes to its 32-byte seed. The
+specification's key covers `2^32` leaf indices and takes hours to build on one
+thread, which no benchmark samples. The large
 LeanVM proof sweep can take substantial time and memory. It is never part of
 the default run. `--same-sizes` and `--distinct-sizes` accept unique positive
 sizes through 512. Each option defaults independently to `1,8,16`. The
@@ -87,12 +88,12 @@ the two output paths must resolve to different files. The current CI dashboard
 does not use this export. Fixture setup and post-timing claim checks are
 outside the timed region. The aggregation and independent-signature fixtures
 sign with real leanXMSS keys, one per signer-and-message pair, each derived
-from its own seed in a seed domain the full keys never use. Every fixture
-signature lies in its key's first bottom tree (leaf indices 0 through 15), so
-each fixture key builds one bottom tree. Fixture generation is untimed and runs
-on every available core; a 512-signer fixture still takes noticeable time.
-Full keys remain for the timed key-generation workload and the fast sign,
-serialization, and single-verify benchmarks. An aggregate's encoding is its
+from its own seed in a seed domain the benchmark keys never use. Every fixture
+key is pruned to leaf indices `FIXTURE_FIRST_LEAF` through `FIXTURE_LAST_LEAF`
+(0 through 15), so it hashes 16 one-time keys. Fixture generation is untimed
+and runs on every available core. The timed key-generation workload and the
+fast sign, serialization and single-verify benchmarks use a benchmark key over
+`BENCHMARK_FIRST_LEAF..=BENCHMARK_LAST_LEAF`. An aggregate's encoding is its
 proof alone, so aggregate verification times
 `lean_pq::Aggregate::from_bytes` given the expected signer-and-message claims:
 it decodes the proof and verifies it against exactly those claims, just as

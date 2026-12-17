@@ -2,9 +2,11 @@ use std::hint::black_box;
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use lean_pq::xmss;
-use lean_pq_comparison::{lean_full_key_seed, FixtureSet};
+use lean_pq_comparison::{
+    lean_benchmark_key_seed, FixtureSet, BENCHMARK_FIRST_LEAF, BENCHMARK_LAST_LEAF,
+};
 
-/// The leaf index the full key signs at in the single-operation benchmarks.
+/// The leaf index the benchmark key signs at in the single-operation benchmarks.
 const LEAN_LEAF_INDEX: xmss::LeafIndex = 0;
 
 const INDEPENDENT_SIGNATURE_SIZES: [usize; 3] = [1, 8, 16];
@@ -21,10 +23,14 @@ fn verify_lean_independent_signatures(fixtures: &FixtureSet) -> bool {
 fn single_operations(criterion: &mut Criterion) {
     let fixtures = FixtureSet::same_claim(1).expect("single-signer fixture should be valid");
     let lean_message = &fixtures.lean_messages()[0];
-    let lean_key = &xmss::SecretKey::from_seed(
-        lean_full_key_seed(0).expect("the full-key seed should be derivable"),
-    );
-    let lean_signature = &lean_key.sign(lean_message, LEAN_LEAF_INDEX);
+    let lean_key = &xmss::SecretKey::pruned(
+        lean_benchmark_key_seed(0).expect("the benchmark key seed should be derivable"),
+        BENCHMARK_FIRST_LEAF..=BENCHMARK_LAST_LEAF,
+    )
+    .expect("the benchmark leaf-index range is empty");
+    let lean_signature = &lean_key
+        .sign(lean_message, LEAN_LEAF_INDEX)
+        .expect("a leaf index of the benchmark key");
     let lean_public_key = &lean_key.public_key();
     let bls_message = fixtures.bls_messages()[0];
     let bls_key = &fixtures.bls_keys()[0];
@@ -47,7 +53,9 @@ fn single_operations(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("sign");
     group.bench_function("lean", |bencher| {
         bencher.iter(|| {
-            black_box(black_box(lean_key).sign(black_box(lean_message), black_box(LEAN_LEAF_INDEX)))
+            black_box(lean_key)
+                .sign(black_box(lean_message), black_box(LEAN_LEAF_INDEX))
+                .expect("a leaf index of the benchmark key")
         });
     });
     group.bench_function("lighthouse", |bencher| {

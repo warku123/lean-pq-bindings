@@ -1,9 +1,10 @@
 # lean-pq-bindings
 
 Language bindings for [leanVM](https://github.com/leanEthereum/leanVM)'s post-quantum signatures:
-stateful **leanXMSS**, stateless **leanSPHINCS**, and zkVM-backed recursive aggregation of both into
-one proof. Every binding wraps the safe Rust facade in [`bindings/rust`](bindings/rust/README.md),
-which pins leanVM by git revision and keeps the proving parameters internal.
+stateful **leanXMSS**, stateless **leanSPHINCS**, the consensus **VRF** tree, and zkVM-backed
+recursive aggregation of both signature schemes into one proof. Every binding wraps the safe Rust
+facade in [`bindings/rust`](bindings/rust/README.md), which pins leanVM by git revision and keeps
+the proving parameters internal.
 
 An encoded aggregate is leanVM's proof alone. Its claims, the (public key, message) pairs it proves,
 travel separately: a receiver decodes the proof together with the claims it expects, and decoding
@@ -125,6 +126,26 @@ lean-pq = { git = "https://github.com/ethereum/lean-pq-bindings.git", tag = "v0.
 ```
 <!-- x-release-please-end -->
 
+## Proving
+
+- Prebuilt packages hold the prover once per CPU tier and run the fastest one the CPU supports,
+  except the Python, Java and Node.js packages on Windows. A source build gets the tiers with
+  `RUSTC_WRAPPER` set to the repository's `scripts/tier-rustc` (the native build scripts set it
+  themselves; a Windows host cannot run it), or matches them with
+  `RUSTFLAGS="-C target-cpu=native"` on the proving machine.
+- `setup(threads)`, before the first aggregation, starts the prover with `threads` threads (0: one
+  per physical core); it fails above the machine's parallelism. Proofs run one at a time per
+  process.
+- `set_low_memory(true)` lowers the peak memory and slows proving, except on macOS on Apple
+  silicon, where it changes nothing. It is off by default.
+- When the build leaves a faster tier unused on this CPU, the first aggregation prints a warning on
+  stderr, which `LEANVM_TIER` set to the tier it names silences.
+- Except on Windows, the Rust code allocates with jemalloc, which keeps freed pages: a process that
+  aggregated keeps its peak memory.
+
+The package version follows the API. `PROTOCOL_VERSION` (`protocolVersion()` and its equivalents)
+is separate: proofs and signatures interoperate only between packages with the same one.
+
 ## Build from source
 
 Clone the repository and follow each binding's README; every binding builds against the
@@ -153,8 +174,8 @@ for each platform.
 
 Each binding uses a language-native wrapper around the Rust implementation. The internal
 [`bindings/native`](bindings/native/README.md) crate supplies a private C-shaped Rust ABI for
-managed wrappers: Java consumes it through the Foreign Function & Memory API, while Go, Zig and
-Nim link its static archive. It is not a separate, supported C binding.
+managed wrappers: Java consumes it through JNA, while Go, Zig and Nim link its static archive.
+It is not a separate, supported C binding.
 
 ## Releases
 

@@ -3,8 +3,9 @@
 
 use std::sync::LazyLock;
 
-use lean_pq::{aggregate, sphincs, xmss, Aggregate, Error, Message, MAX_CHILDREN};
-use lean_vm::AggregateError;
+use lean_pq::{
+    aggregate, aggregate_only, setup, sphincs, xmss, Aggregate, Error, Message, MAX_CHILDREN,
+};
 
 /// Two signers, shared by every test so each key is generated once.
 struct Signers {
@@ -13,7 +14,7 @@ struct Signers {
 }
 
 static SIGNERS: LazyLock<Signers> = LazyLock::new(|| Signers {
-    xmss: xmss::SecretKey::from_seed([5; 32]),
+    xmss: xmss::SecretKey::pruned([5; 32], 0..=7).unwrap(),
     sphincs: sphincs::SecretKey::from_seed([6; 32]),
 });
 
@@ -31,7 +32,8 @@ type SphincsClaims<'a> = &'a [(sphincs::PublicKey, Message)];
 fn xmss_input(message: Message, leaf_index: u32) -> (xmss::PublicKey, Message, xmss::Signature) {
     // A fresh leanXMSS signature of the message at the leaf index.
     let key = &SIGNERS.xmss;
-    (key.public_key(), message, key.sign(&message, leaf_index))
+    let signature = key.sign(&message, leaf_index).unwrap();
+    (key.public_key(), message, signature)
 }
 
 fn sphincs_input(message: Message) -> (sphincs::PublicKey, Message, sphincs::Signature) {
@@ -76,6 +78,41 @@ fn aggregates_both_schemes_recursively_and_round_trips() {
     assert_eq!(
         format!("{received:?}"),
         "Aggregate { xmss_claims: 2, sphincs_claims: 1, .. }"
+    );
+}
+
+#[test]
+fn proves_only_the_claims_asked_for() {
+    let xmss_key = SIGNERS.xmss.public_key();
+    let sphincs_key = SIGNERS.sphincs.public_key();
+    // LEAF proves (key, FIRST); the raw signatures add (key, SECOND) under each scheme. Keep two of the three.
+    let only = aggregate_only(
+        &[&LEAF],
+        &[xmss_input(SECOND, 5)],
+        &[sphincs_input(SECOND)],
+        &[(xmss_key, SECOND), (xmss_key, FIRST), (xmss_key, SECOND)],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(only.xmss_claims(), [(xmss_key, FIRST), (xmss_key, SECOND)]);
+    assert_eq!(only.sphincs_claims(), Vec::new());
+    let bytes = only.to_bytes();
+    Aggregate::from_bytes(&bytes, &[(xmss_key, FIRST), (xmss_key, SECOND)], &[]).unwrap();
+    assert_eq!(
+        Aggregate::from_bytes(
+            &bytes,
+            &[(xmss_key, FIRST), (xmss_key, SECOND)],
+            &[(sphincs_key, SECOND)]
+        )
+        .unwrap_err(),
+        Error::AggregateRejected
+    );
+
+    // A claim the inputs do not cover.
+    let uncovered = aggregate_only(&[&LEAF], &[], &[], &[(xmss_key, SECOND)], &[]).unwrap_err();
+    assert!(
+        uncovered.to_string().contains("not covered by the inputs"),
+        "{uncovered}"
     );
 }
 
@@ -147,13 +184,8 @@ fn rejects_more_children_than_one_proof_recurses_over() {
 fn rejects_empty_input() {
     // Nothing to prove: no children, no raw signatures.
     let error = aggregate(&[], &[], &[]).unwrap_err();
-    assert_eq!(
-        error,
-        Error::Aggregation {
-            reason: AggregateError::InvalidInput("nothing to publish"),
-        }
-    );
-    // Bindings match on this prefix; the reason after it is upstream's wording.
+    assert!(matches!(error, Error::Aggregation { .. }), "{error:?}");
+    // Bindings match on this prefix; the reason after it is the prover's wording.
     assert!(error.to_string().starts_with("aggregation failed: "));
 }
 
@@ -173,7 +205,7 @@ fn rejects_tampered_and_truncated_bytes() {
     let mut moved = bytes.clone();
     moved[8] ^= 1;
 
-    // Each fails, at decoding or at verification, against the proof's own claims.
+    // Each fails against the proof's own claims.
     for mutated in [&tampered[..], truncated, &moved[..]] {
         let error = Aggregate::from_bytes(mutated, &claims, &[]).unwrap_err();
         assert!(
@@ -181,12 +213,15 @@ fn rejects_tampered_and_truncated_bytes() {
             "{error:?}"
         );
     }
-    assert_eq!(
-        Aggregate::from_bytes(truncated, &claims, &[]).unwrap_err(),
-        Error::MalformedAggregate
-    );
-    assert_eq!(
-        Error::MalformedAggregate.to_string(),
-        "malformed aggregate: the bytes are not a leanVM aggregate proof"
-    );
+}
+
+#[test]
+fn rejects_more_threads_than_the_machine_runs() {
+    assert!(matches!(
+        setup(usize::MAX),
+        Err(Error::TooManyThreads {
+            threads: usize::MAX,
+            ..
+        })
+    ));
 }

@@ -7,10 +7,10 @@ use std::{
 
 use anyhow::{bail, ensure, Context, Result};
 use lean_pq_comparison::{
-    ensure_distinct_output_paths, lean_fixture_signers, lean_full_key_seed, BenchmarkReport,
+    ensure_distinct_output_paths, lean_benchmark_key_seed, lean_fixture_signers, BenchmarkReport,
     ComparisonReport, FixtureSet, LeanXmssClaim, LeanXmssInput, RecursiveAggregationReport,
-    RunConfig, SampleSummary, KEY_CREATION_WORKLOAD, LIGHTHOUSE_REVISION, MIXED_CLAIM_SIGNATURES,
-    RECURSIVE_CHILD_SIGNERS,
+    RunConfig, SampleSummary, BENCHMARK_FIRST_LEAF, BENCHMARK_LAST_LEAF, KEY_CREATION_WORKLOAD,
+    LIGHTHOUSE_REVISION, MIXED_CLAIM_SIGNATURES, RECURSIVE_CHILD_SIGNERS,
 };
 
 const SEMANTIC_WARNING: &str = "WARNING: leanVM aggregation of leanXMSS signatures generates zkVM proofs, while Lighthouse BLS aggregation combines elliptic-curve points; these operations do not have identical security semantics.";
@@ -25,7 +25,7 @@ fn main() -> Result<()> {
 }
 
 fn run(config: RunConfig) -> Result<()> {
-    lean_pq::setup();
+    lean_pq::setup(0)?;
 
     let mixed_capacity = config.mixed_claim_counts.len() * 2;
     let mut comparisons = Vec::with_capacity(
@@ -175,11 +175,15 @@ fn measure_key_creation(samples: usize) -> Result<ComparisonReport> {
     for_each_paired_sample(
         samples,
         |sample| {
-            let seed = lean_full_key_seed(sample).with_context(|| {
+            let seed = lean_benchmark_key_seed(sample).with_context(|| {
                 format!("{WORKLOAD} (sample {sample}): failed to derive the LeanVM seed")
             })?;
             let start = Instant::now();
-            let key = lean_pq::xmss::SecretKey::from_seed(black_box(seed));
+            let key = lean_pq::xmss::SecretKey::pruned(
+                black_box(seed),
+                BENCHMARK_FIRST_LEAF..=BENCHMARK_LAST_LEAF,
+            )
+            .context("the benchmark leaf-index range is empty")?;
             let duration = start.elapsed();
             black_box(key.public_key());
             lean_durations.push(duration);
@@ -1008,7 +1012,7 @@ mod tests {
 
     #[test]
     fn timed_verification_accepts_only_the_proven_claims() {
-        lean_pq::setup();
+        lean_pq::setup(0).unwrap();
         let fixtures = FixtureSet::distinct_claims(2).unwrap();
         let expected = fixtures.lean_expected_claims();
         let (_, aggregate) = timed_lean_aggregate(&fixtures.lean_inputs(), &expected).unwrap();

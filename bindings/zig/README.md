@@ -6,9 +6,10 @@ and their zkVM-backed recursive aggregation:
 - **leanXMSS**: stateful. A key signs at `2^32` leaf indices; never sign two different messages
   at the same leaf index.
 - **leanSPHINCS**: stateless. A key signs at most `2^30` messages; signing is deterministic.
+- **VRF**: the consensus VRF tree.
 
-Public keys and messages are `[32]u8`; signatures are `[2404]u8` (leanXMSS) and `[7740]u8`
-(leanSPHINCS). `XmssSecretKey`, `SphincsSecretKey`, and `Aggregate` own native handles: call
+Public keys and messages are `[32]u8`; signatures are `[1556]u8` (leanXMSS) and `[7740]u8`
+(leanSPHINCS). `XmssSecretKey`, `SphincsSecretKey`, `VrfKey` and `Aggregate` own native handles: call
 `deinit` exactly once on each. Slices returned by `Aggregate.toBytes`, `xmssClaims`, and
 `sphincsClaims` belong to the caller's allocator.
 
@@ -70,10 +71,10 @@ const std = @import("std");
 const lpq = @import("lean_pq");
 
 pub fn main() !void {
-    const allocator = std.heap.page_allocator;
     const message: lpq.Message = [_]u8{0x42} ** 32;
 
-    var xmss_key = try lpq.XmssSecretKey.fromSeed([_]u8{0x01} ** 32);
+    // A testnet key: fromSeed(seed) is the specification's.
+    var xmss_key = try lpq.XmssSecretKey.fromSeedPruned([_]u8{0x01} ** 32, 0, 1023);
     defer xmss_key.deinit();
     const xmss_signature = try xmss_key.sign(message, 7);
     try lpq.xmssVerify(try xmss_key.publicKey(), message, &xmss_signature);
@@ -83,49 +84,63 @@ pub fn main() !void {
     const sphincs_signature = try sphincs_key.sign(message);
     try lpq.sphincsVerify(try sphincs_key.publicKey(), message, &sphincs_signature);
 
-    var leaf = try lpq.Aggregate.create(&.{}, &.{.{
-        .public_key = try xmss_key.publicKey(),
-        .message = message,
-        .signature = xmss_signature,
-    }}, &.{.{
-        .public_key = try sphincs_key.publicKey(),
-        .message = message,
-        .signature = sphincs_signature,
-    }});
-    defer leaf.deinit();
-    var root = try lpq.Aggregate.create(&.{&leaf}, &.{}, &.{});
-    defer root.deinit();
-
-    // The encoding is the proof alone; the receiver supplies the claims it expects.
-    const encoded = try root.toBytes(allocator);
-    defer allocator.free(encoded);
-    var received = try lpq.Aggregate.fromBytes(encoded, &.{.{
-        .public_key = try xmss_key.publicKey(),
-        .message = message,
-    }}, &.{.{
-        .public_key = try sphincs_key.publicKey(),
-        .message = message,
-    }});
-    defer received.deinit();
-    const claims = try received.xmssClaims(allocator);
-    defer allocator.free(claims);
-    std.debug.assert(claims.len == 1);
+    var vrf_key = try lpq.VrfKey.initPruned([_]u8{0x03} ** 32, 1000, 2000); // a testnet range: VrfKey.init(seed) is the whole tree
+    defer vrf_key.deinit();
+    const vrf_root = try vrf_key.root();
+    try lpq.vrfVerify(vrf_root, 1500, &try vrf_key.proof(1500));
 }
 ```
 
-Verification failures return `error.InvalidSignature`; other native errors return
-`error.NativeFailure` or `error.NativePanic`, and `lastError` copies the message.
+- leanXMSS keys are stateful: store your own leaf index next to `XmssSecretKey.toBytes()` and never sign two different messages at the same index.
+- Building a leanXMSS key (`generate`, `fromSeed`, `fromBytes`) hashes all `2^32` one-time keys, which takes hours on one core: build it once and keep its cache (below). The build runs on one thread and can be neither interrupted nor resumed; building the cache in parts, on several threads and with checkpoints, is a coming addition.
+- `XmssSecretKey.fromSeedPruned(seed, first, last)` builds a key over the leaf indices `first` to `last` only, both included, for testnets and custom setups as in the example: its public key is not the specification's, so keep the range with the seed. An empty range and a leaf index outside the range are `error.NativeFailure`.
+- leanSPHINCS keys are stateless and deterministic, and sign at most `2^30` messages.
+- `toBytes()` is the key's 32-byte seed, which is secret, so `fromBytes` rebuilds the specification's key. Restore a pruned leanXMSS key with `fromSeedPruned` and its range, or from its cache.
+- `XmssSecretKey.cacheToBytes(allocator)` returns the key's cache, which is not secret: its range and the lowest level of its tree the key stores (64 MiB for the specification's key). `XmssSecretKey.fromCacheBytes(seed, public_key, cache)` loads the key, pruned or not, from it instead of building the tree again, checking it against the public key.
+- Each `XmssSecretKey`, `SphincsSecretKey`, `VrfKey` and `Aggregate` owns a native handle its copies share: call `deinit` on one copy, exactly once, then use none. Returned slices belong to the allocator you pass.
+- A bad signature or VRF proof returns `error.InvalidSignature`. After `error.InvalidSignature`, `error.NativeFailure` or `error.NativePanic`, call `lastError` once on the same thread to get the native message. Errors detected in Zig, such as `error.TooManyChildren`, do not set a native message.
 
-leanXMSS keys are stateful: persist your own durable high-water leaf index alongside
-`XmssSecretKey.toBytes()` and advance it before publishing a signature. Secret key bytes are secret
-material: the leanXMSS or leanSPHINCS seed.
+## Aggregate
 
-`Aggregate.create` verifies every raw signature before proving and runs one proof at a time per
-process; one aggregation takes seconds and about 1.6 GB of memory. `Aggregate.toBytes` encodes the
-proof alone, without its claims: send the claims alongside it, or let the receiver rebuild them.
-`Aggregate.fromBytes(data, xmss_claims, sphincs_claims)` verifies that the proof proves exactly
-those claims, in any order with a repeated claim counted once, and fails with `error.NativeFailure`
-for malformed bytes or any other claim set; so every `Aggregate` value is proven, and
-`xmssClaims` and `sphincsClaims` return the claims, strictly sorted, in the slice type
-`fromBytes` takes. `setup()` moves the one-time guest build ahead of the first proof; calling it
-is optional and idempotent.
+With the keys and signatures above:
+
+```zig
+const allocator = std.heap.page_allocator;
+
+var leaf = try lpq.Aggregate.create(&.{}, &.{.{
+    .public_key = try xmss_key.publicKey(),
+    .message = message,
+    .signature = xmss_signature,
+}}, &.{.{
+    .public_key = try sphincs_key.publicKey(),
+    .message = message,
+    .signature = sphincs_signature,
+}});
+defer leaf.deinit();
+var root = try lpq.Aggregate.create(&.{&leaf}, &.{}, &.{});
+defer root.deinit();
+
+const encoded = try root.toBytes(allocator);
+defer allocator.free(encoded);
+var received = try lpq.Aggregate.fromBytes(encoded, &.{.{
+    .public_key = try xmss_key.publicKey(),
+    .message = message,
+}}, &.{.{
+    .public_key = try sphincs_key.publicKey(),
+    .message = message,
+}});
+defer received.deinit();
+```
+
+- `Aggregate.create` verifies raw signatures first and takes at most `max_children` (16) children, which it neither consumes nor retains.
+- `Aggregate.createOnly` takes the claims the result proves too, in any order; each must be one the inputs cover.
+- `toBytes` is the proof alone: send the claims (`xmssClaims`, `sphincsClaims`) alongside it.
+- `Aggregate.fromBytes` takes the claims in any order (a repeat counts once) and fails with `error.NativeFailure` for any other set, so every `Aggregate` is proven.
+- `setup(threads)` fails if the prover already runs with another thread count. See [Proving](../../README.md#proving).
+- A process forked after the prover started cannot aggregate.
+
+## VRF
+
+A key is a 32-byte seed. `VrfKey.init(seed)` builds the `pq` specification's key, whose root, `compute_vrf_root(seed)`, depends on the seed alone; it hashes all `2^31` slots, which is slow, so keep its cache (below). `VrfKey.initPruned(seed, start, end)` builds a key over the slots `[start, end)` only, for testnets as in the example: its root is not the specification's, so keep the range with the seed. A proof costs about `3 sqrt(R)` hashes for `R` slots. A proof is 1024 bytes: the slot's secret, then its leaf's 31 siblings, which reveal no other secret. An empty range, a range past `2^31` and a slot outside the range fail with `error.NativeFailure`.
+
+`cacheToBytes(allocator)` encodes the key's cache, its range and cached layer (about `32 sqrt(R)` bytes, no secret), and `VrfKey.fromCacheBytes(seed, root, cache)` rebuilds the key from its seed and that cache without hashing the range, failing if the cache does not lead to `root`.

@@ -1,6 +1,8 @@
 # leanVM selects its binary-field and Keccak kernels by compile-time target feature; upstream
 # builds with `target-cpu=native`. Pin a portable baseline instead: AVX2 and PCLMULQDQ enable
-# the x86_64 carry-less multiplication kernels, and are present on every AVX2-capable CPU.
+# the x86_64 carry-less multiplication kernels, and are present on every AVX2-capable CPU. On this
+# baseline, scripts/tier-rustc (RUSTC_WRAPPER) adds the experimental prover's CPU tiers, picked at
+# run time.
 [target.x86_64-apple-darwin]
 rustflags = ["-C", "target-feature=+avx2,+pclmulqdq"]
 
@@ -20,3 +22,8 @@ rustflags = ["-C", "target-feature=+avx2,+pclmulqdq"]
 # load without the Visual C++ redistributable.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+avx2,+pclmulqdq,+crt-static"]
+
+# jemalloc's default configuration, as `allocator`'s `library` feature sets it: a static library's linker drops that
+# setting's unreferenced object.
+[env]
+JEMALLOC_SYS_WITH_MALLOC_CONF = "dirty_decay_ms:-1"

@@ -4,7 +4,8 @@
 //! (`known_answer.hex`) share: seed `37i + 11`, message `7i + 3`, both reduced mod 256.
 //!
 //! ```text
-//!     fixtures/lean_sphincs_known_answer.hex   EthLib dce7a2de / leanVM 5e3ade21 and 28368657:
+//!     fixtures/lean_sphincs_known_answer.hex   EthLib dce7a2de / leanVM 5e3ade21, 28368657 and
+//!                                              ca09ce81:
 //!                                              public key PK.seed || PK.root, then the signature
 //!     fixtures/lean_sphincs_pre_fips205.hex    the same seed and message under leanVM ed7d2b9,
 //!                                              the previous layout: root || public parameter

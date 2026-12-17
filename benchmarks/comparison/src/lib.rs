@@ -24,48 +24,61 @@ pub const MAX_RECURSIVE_FAN_IN: usize = lean_pq::MAX_CHILDREN;
 pub const RECURSIVE_AGGREGATION_WORKLOAD: &str = "recursive_same_claim_aggregate";
 pub const KEY_CREATION_WORKLOAD: &str = "key_creation";
 pub const LIGHTHOUSE_REVISION: &str = "e423a66763bb1bd780492d635123f208d80c3538";
-/// The leaf indices fixture signers sign at, all in a key's first bottom tree, so a fixture
-/// key builds one bottom tree only.
+/// The leaf indices of a fixture signer's leanXMSS key.
 pub const FIXTURE_FIRST_LEAF: lean_pq::xmss::LeafIndex = 0;
 pub const FIXTURE_LAST_LEAF: lean_pq::xmss::LeafIndex = 15;
+/// The leaf indices of the leanXMSS key whose creation and signing the benchmarks time.
+///
+/// The specification's key signs at `2^32` leaf indices and takes hours to build on one thread,
+/// which no benchmark samples; this key has `2^16` leaf indices and signs in the same time.
+pub const BENCHMARK_FIRST_LEAF: lean_pq::xmss::LeafIndex = 0;
+pub const BENCHMARK_LAST_LEAF: lean_pq::xmss::LeafIndex = 65_535;
 
-/// Seed domains: a leanXMSS seed must back one key only, so fixture keys and full keys
+/// Seed domains: a leanXMSS seed must back one key only, so fixture keys and benchmark keys
 /// never share a seed.
 const FIXTURE_SEED_DOMAIN: u8 = 1;
-const FULL_KEY_SEED_DOMAIN: u8 = 2;
+const BENCHMARK_KEY_SEED_DOMAIN: u8 = 2;
 
 /// Returns deterministic, nonzero 32-byte material: BLS fixture keys and messages.
 pub fn deterministic_key_material(index: usize) -> Result<[u8; 32]> {
     indexed_bytes(index)
 }
 
-/// Returns the seed of full leanXMSS key `index`, which no fixture signer's key uses.
-pub fn lean_full_key_seed(index: usize) -> Result<[u8; lean_pq::xmss::SEED_LEN]> {
-    lean_seed(FULL_KEY_SEED_DOMAIN, 0, index)
+/// Returns the seed of benchmark leanXMSS key `index`, which no fixture signer's key uses.
+pub fn lean_benchmark_key_seed(index: usize) -> Result<[u8; lean_pq::xmss::SEED_LEN]> {
+    lean_seed(BENCHMARK_KEY_SEED_DOMAIN, 0, index)
 }
 
 /// Returns untimed fixture signer `index` signing message `message_index`.
 ///
 /// The key is a real leanXMSS key derived from its own seed: each signer-and-message pair
-/// has one, so a key only ever signs one message. It signs at leaf index
-/// `FIXTURE_FIRST_LEAF + message_index % 16`, in its first bottom tree.
+/// has one, so a key only ever signs one message. It is pruned to the leaf indices
+/// `FIXTURE_FIRST_LEAF..=FIXTURE_LAST_LEAF` and signs at
+/// `FIXTURE_FIRST_LEAF + message_index % 16`.
 pub fn lean_fixture_signer(index: usize, message_index: usize) -> Result<LeanXmssInput> {
     let message = indexed_bytes(message_index)?;
     let seed = lean_seed(FIXTURE_SEED_DOMAIN, message_index, index)?;
     let leaf_span = usize::try_from(FIXTURE_LAST_LEAF - FIXTURE_FIRST_LEAF + 1)?;
     let leaf_index =
         FIXTURE_FIRST_LEAF + lean_pq::xmss::LeafIndex::try_from(message_index % leaf_span)?;
-    let key = lean_pq::xmss::SecretKey::from_seed(seed);
-    let signature = key.sign(&message, leaf_index);
+    let key = pruned_fixture_key(seed)?;
+    let signature = key
+        .sign(&message, leaf_index)
+        .expect("a fixture leaf index");
     Ok((key.public_key(), message, signature))
+}
+
+/// Returns a fixture key: the key of `seed` over `FIXTURE_FIRST_LEAF..=FIXTURE_LAST_LEAF`.
+fn pruned_fixture_key(seed: [u8; lean_pq::xmss::SEED_LEN]) -> Result<lean_pq::xmss::SecretKey> {
+    lean_pq::xmss::SecretKey::pruned(seed, FIXTURE_FIRST_LEAF..=FIXTURE_LAST_LEAF)
+        .context("the fixture leaf-index range is empty")
 }
 
 /// Returns fixture signers `signers`, signer `index` signing message `message_index(index)`,
 /// in order.
 ///
-/// Each real key builds its top tree and one bottom tree, `2^16` leaves each, before its
-/// first signature, so the signers are generated on every available core. The result does
-/// not depend on the core count.
+/// Each key hashes its 16 one-time keys before its first signature, so the signers are
+/// generated on every available core. The result does not depend on the core count.
 pub fn lean_fixture_signers(
     signers: Range<usize>,
     message_index: impl Fn(usize) -> usize + Sync,

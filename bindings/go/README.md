@@ -1,7 +1,7 @@
 # lean-pq Go bindings
 
-Go bindings for leanXMSS and leanSPHINCS signatures and their recursive aggregation from
-[leanVM](https://github.com/leanEthereum/leanVM), backed by a native Rust static archive linked into
+Go bindings for leanXMSS and leanSPHINCS signatures, their recursive aggregation and the VRF tree
+from [leanVM](https://github.com/leanEthereum/leanVM), backed by a native Rust static archive linked into
 the final program through cgo. The Go API uses normal Go values and `Close` methods; it does not
 expose C pointers or the internal bridge ABI.
 
@@ -81,7 +81,8 @@ import (
 func main() {
     message := [32]byte{0x42}
 
-    xmssKey, err := leanpq.XmssSecretKeyFromSeed([32]byte{0x01})
+    // A testnet key: XmssSecretKeyFromSeed(seed) is the specification's.
+    xmssKey, err := leanpq.XmssSecretKeyFromSeedPruned([32]byte{0x01}, 0, 1023)
     if err != nil {
         log.Fatal(err)
     }
@@ -111,52 +112,83 @@ func main() {
     if err != nil {
         log.Fatal(err)
     }
-
-    leaf, err := leanpq.AggregateSignatures(
-        nil,
-        []leanpq.XmssSignedMessage{{PublicKey: xmssPublicKey, Message: message, Signature: xmssSignature}},
-        []leanpq.SphincsSignedMessage{{PublicKey: sphincsPublicKey, Message: message, Signature: sphincsSignature}},
-    )
-    if err != nil {
+    if err := leanpq.SphincsVerify(sphincsPublicKey, message, sphincsSignature); err != nil {
         log.Fatal(err)
     }
-    defer leaf.Close()
-    root, err := leanpq.AggregateSignatures([]*leanpq.Aggregate{leaf}, nil, nil)
-    if err != nil {
-        log.Fatal(err)
-    }
-    defer root.Close()
-
-    encoded, err := root.Bytes() // the proof alone: send the claims alongside it
-    if err != nil {
-        log.Fatal(err)
-    }
-    xmssClaims, err := root.XmssClaims()
-    if err != nil {
-        log.Fatal(err)
-    }
-    sphincsClaims, err := root.SphincsClaims()
-    if err != nil {
-        log.Fatal(err)
-    }
-    // Decodes the proof and verifies it proves exactly these claims.
-    received, err := leanpq.AggregateFromBytes(encoded, xmssClaims, sphincsClaims)
-    if err != nil {
-        log.Fatal(err)
-    }
-    defer received.Close()
-    log.Printf("leanXMSS claims: %x", xmssClaims)
+    log.Print("signed and verified with leanXMSS and leanSPHINCS")
 }
 ```
 
-leanXMSS keys are stateful: persist your own durable high-water leaf index alongside
-`XmssSecretKey.Bytes()` and never sign two different messages at the same leaf index. leanSPHINCS
-keys are stateless and deterministic: `SphincsSecretKey.Bytes()` is the 32-byte seed, and a key
-signs at most 2^30 messages.
+- leanXMSS keys are stateful: store your own leaf index next to `XmssSecretKey.Bytes()` and never sign two different messages at the same index.
+- Building a leanXMSS key (`GenerateXmssSecretKey`, `XmssSecretKeyFromSeed`, `XmssSecretKeyFromBytes`) hashes all 2^32 one-time keys, which takes hours on one core: build it once and keep its cache (below). The build runs on one thread and can be neither interrupted nor resumed; building the cache in parts, on several threads and with checkpoints, is a coming addition.
+- `XmssSecretKeyFromSeedPruned(seed, first, last)` builds a key over the leaf indices `first` to `last` only, both included, for testnets and custom setups as in the example: its public key is not the specification's, so keep the range with the seed. An empty range and a leaf index outside the range are errors.
+- leanSPHINCS keys are stateless and deterministic, and sign at most 2^30 messages.
+- `Bytes()` is the key's 32-byte seed, which is secret, so `XmssSecretKeyFromBytes` rebuilds the specification's key. Restore a pruned leanXMSS key with `XmssSecretKeyFromSeedPruned` and its range, or from its cache.
+- `CacheBytes()` returns an `XmssSecretKey`'s cache, which is not secret: its range and the lowest level of its tree the key stores (64 MiB for the specification's key). `XmssSecretKeyFromCacheBytes(seed, publicKey, cache)` loads the key, pruned or not, from it instead of building the tree again, checking it against the public key.
+- Copies of a key or an `Aggregate` share one native object: `Close` on any closes all.
 
-`Aggregate.Bytes()` encodes the proof alone, not its claims: send `XmssClaims()` and
-`SphincsClaims()` alongside it, or have the receiver rebuild the claims it expects.
-`AggregateFromBytes(bytes, xmssClaims, sphincsClaims)` verifies the proof against exactly those
-claims, given in any order with a repeated claim counted once, and rejects any other claim set.
-`AggregateSignatures` verifies every raw signature before proving, so every `Aggregate` is proven.
-`Setup` moves the one-time setup ahead of the first proof; calling it is optional.
+## VRF
+
+```go
+vrfKey, err := leanpq.VrfKeyFromSeedPruned([32]byte{0x03}, 1000, 2000) // a testnet range: VrfKeyFromSeed(seed) is the whole tree
+if err != nil {
+    log.Fatal(err)
+}
+defer vrfKey.Close()
+root, err := vrfKey.Root()
+if err != nil {
+    log.Fatal(err)
+}
+proof, err := vrfKey.Proof(1500)
+if err != nil {
+    log.Fatal(err)
+}
+if err := leanpq.VrfVerify(root, 1500, proof); err != nil {
+    log.Fatal(err)
+}
+```
+
+A key is a 32-byte seed. `VrfKeyFromSeed(seed)` builds the `pq` specification's key, whose root, `compute_vrf_root(seed)`, depends on the seed alone; it hashes all `2^31` slots, which is slow, so keep its cache (below). `VrfKeyFromSeedPruned(seed, start, end)` builds a key over the slots `[start, end)` only, for testnets as in the example: its root is not the specification's, so keep the range with the seed. A proof costs about `3 sqrt(R)` hashes for `R` slots. A proof is 1024 bytes: the slot's secret, then its leaf's 31 siblings, which reveal no other secret. An empty range, a range past `2^31` and a slot outside the range return an error.
+
+`CacheBytes()` encodes the key's cache, its range and cached layer (about `32 sqrt(R)` bytes, no secret), and `VrfKeyFromCacheBytes(seed, root, cache)` rebuilds the key from its seed and that cache without hashing the range, failing if the cache does not lead to `root`.
+
+## Aggregate
+
+With the keys and signatures above:
+
+```go
+leaf, err := leanpq.AggregateSignatures(
+    nil,
+    []leanpq.XmssSignedMessage{{PublicKey: xmssPublicKey, Message: message, Signature: xmssSignature}},
+    []leanpq.SphincsSignedMessage{{PublicKey: sphincsPublicKey, Message: message, Signature: sphincsSignature}},
+)
+if err != nil {
+    log.Fatal(err)
+}
+defer leaf.Close()
+root, err := leanpq.AggregateSignatures([]*leanpq.Aggregate{leaf}, nil, nil)
+if err != nil {
+    log.Fatal(err)
+}
+defer root.Close()
+
+encoded, err := root.Bytes()
+if err != nil {
+    log.Fatal(err)
+}
+received, err := leanpq.AggregateFromBytes(
+    encoded,
+    []leanpq.Claim{{PublicKey: xmssPublicKey, Message: message}},
+    []leanpq.Claim{{PublicKey: sphincsPublicKey, Message: message}},
+)
+if err != nil {
+    log.Fatal(err)
+}
+defer received.Close()
+```
+
+- `AggregateSignatures` verifies raw signatures first and takes at most 16 children, which it neither consumes nor closes.
+- `AggregateSignaturesOnly` takes the claims the result proves too, in any order; each must be one the inputs cover.
+- `Bytes()` is the proof alone: send the claims (`XmssClaims()`, `SphincsClaims()`) alongside it.
+- `AggregateFromBytes` takes the claims in any order (a repeat counts once) and rejects any other set, so every `Aggregate` is proven.
+- `Setup(threads)` fails if the prover already runs with another thread count. See [Proving](../../README.md#proving).
