@@ -21,7 +21,7 @@ getrandom = "0.3"
 lean_sphincs = { workspace = true }
 # leanVM's experimental prover makes the same proofs as its default stable one (leanVM pins them
 # byte-identical) about twice as fast.
-lean_vm = { workspace = true, optional = true, features = ["experimental_prover"] }
+lean_vm = { workspace = true, optional = true, features = ["cpu_tiers"] }
 lean_xmss = { workspace = true }
 thiserror = "2.0.21"
 

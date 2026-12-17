@@ -50,7 +50,7 @@ public final class XmssSecretKey implements AutoCloseable {
         }
     }
 
-    /** Signs a 32-byte message at an unsigned 32-bit leaf index, returning a 2404-byte signature. */
+    /** Signs a 32-byte message at an unsigned 32-bit leaf index, returning a 1556-byte signature. */
     public byte[] sign(byte[] message, long leafIndex) {
         Native.requireLength(message, Native.MESSAGE_LENGTH, "message");
         try (NativeHandle.Borrow borrowed = handle.borrow()) {

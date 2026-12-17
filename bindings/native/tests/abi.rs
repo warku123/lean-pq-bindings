@@ -40,7 +40,7 @@ fn native_abi_signs_verifies_and_aggregates() {
                 OK
             );
             let xmss_sig = take(buffer);
-            assert_eq!(xmss_sig.len(), 2404);
+            assert_eq!(xmss_sig.len(), 1556);
             assert_eq!(
                 lpq_xmss_verify(
                     xmss_pk.as_ptr(),

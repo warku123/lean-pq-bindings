@@ -7,7 +7,7 @@
  * Buffers returned through lpq_buffer must be released with lpq_buffer_free exactly once.
  *
  * Public keys and messages are 32 bytes. Secret keys in both schemes are their 32-byte seed.
- * leanXMSS signatures are 2404 bytes and leanSPHINCS signatures are 7740 bytes.
+ * leanXMSS signatures are 1556 bytes and leanSPHINCS signatures are 7740 bytes.
  */
 #ifndef LEAN_PQ_NATIVE_H
 #define LEAN_PQ_NATIVE_H
@@ -47,7 +47,7 @@ int32_t lpq_sphincs_verify(const uint8_t *public_key, size_t public_key_len, con
 
 /*
  * Raw signatures are concatenated fixed-width records of public key (32) | message (32) |
- * signature: 2468-byte records for leanXMSS and 7804-byte records for leanSPHINCS. Children are
+ * signature: 1620-byte records for leanXMSS and 7804-byte records for leanSPHINCS. Children are
  * at most 16 aggregates; the call neither consumes nor retains them.
  */
 int32_t lpq_aggregate_create(lpq_aggregate *const *children, size_t child_count, const uint8_t *xmss, size_t xmss_count, const uint8_t *sphincs, size_t sphincs_count, lpq_aggregate **out);

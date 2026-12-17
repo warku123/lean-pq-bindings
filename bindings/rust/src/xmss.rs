@@ -27,7 +27,7 @@ use std::fmt;
 use lean_xmss::{
     key_gen, sign as xmss_sign, verify as xmss_verify, LeafIndex as UpstreamLeafIndex,
     LeanXmssExpandedSecretKey, LeanXmssPublicKey, LeanXmssSignature,
-    SecretKey as UpstreamSecretKey, LOG_LIFETIME as UPSTREAM_LOG_LIFETIME, MAX_CACHED_BOTTOM_TREES,
+    SecretKey as UpstreamSecretKey, LOG_LIFETIME as UPSTREAM_LOG_LIFETIME,
     PUB_KEY_SIZE, SECRET_KEY_LEN as UPSTREAM_SECRET_KEY_LEN, SIG_SIZE,
 };
 
@@ -45,9 +45,9 @@ pub const SECRET_KEY_LEN: usize = SEED_LEN;
 ///     leaf index      4
 ///     bottom layer 1200 = randomizer 16 + 58 chain values * 16 + 16 path nodes * 16
 ///     top layer    1200   same layout
-///     total        2404
+///     total        1556
 /// ```
-pub const SIGNATURE_LEN: usize = 2404;
+pub const SIGNATURE_LEN: usize = 1556;
 
 /// Position of the one-time key a signature uses.
 ///
@@ -76,8 +76,6 @@ const _: () = assert!(SIGNATURE_LEN == SIG_SIZE);
 const _: () = assert!(PUBLIC_KEY_LEN == PUB_KEY_SIZE);
 const _: () = assert!(LOG_LIFETIME == UPSTREAM_LOG_LIFETIME);
 const _: () = assert!(LOG_LIFETIME == LeafIndex::BITS as usize);
-// The `SecretKey` docs promise this many cached bottom trees.
-const _: () = assert!(MAX_CACHED_BOTTOM_TREES == 8);
 const _: fn(UpstreamLeafIndex) -> LeafIndex = |index| index;
 const _: fn(UpstreamSecretKey) -> Seed = |seed| seed;
 
@@ -193,12 +191,9 @@ impl SecretKey {
         PublicKey(self.expanded.public_key())
     }
 
-    /// Builds the bottom tree holding a leaf index, ahead of signing there.
-    ///
-    /// Signing builds it on demand, so this only moves the cost earlier.
-    pub fn prepare(&self, leaf_index: LeafIndex) {
-        self.expanded.prepare(leaf_index);
-    }
+    /// Nothing to prepare: this leanXMSS version builds the key's whole tree at generation, so
+    /// signing never has to build a bottom tree on demand. Kept because the ABI has this call.
+    pub fn prepare(&self, _leaf_index: LeafIndex) {}
 
     /// Signs a message at a leaf index.
     ///
@@ -230,13 +225,13 @@ pub struct Signature(pub(crate) LeanXmssSignature);
 impl Signature {
     /// Decodes a signature.
     ///
-    /// Every 2404-byte string decodes, and re-encodes to the same bytes.
+    /// Every 1556-byte string decodes, and re-encodes to the same bytes.
     ///
     /// # Errors
     ///
-    /// Fails when the input is not 2404 bytes long.
+    /// Fails when the input is not 1556 bytes long.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
-        // A slice converts into the array only when its length is exactly 2404.
+        // A slice converts into the array only when its length is exactly 1556.
         let array = bytes.try_into().map_err(|_| Error::InvalidLength {
             encoding: Encoding::XmssSignature,
             expected: SIGNATURE_LEN,
@@ -260,7 +255,7 @@ impl Signature {
 
 impl fmt::Debug for Signature {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // 2404 bytes would drown a log line: the leaf index identifies it.
+        // 1556 bytes would drown a log line: the leaf index identifies it.
         f.debug_struct("Signature")
             .field("leaf_index", &self.leaf_index())
             .finish_non_exhaustive()

@@ -22,7 +22,7 @@ class LeanPqTest {
         try (XmssSecretKey xmss = XmssSecretKey.fromSeed(bytes(1));
              SphincsSecretKey sphincs = SphincsSecretKey.fromSeed(bytes(2))) {
             byte[] xmssSignature = xmss.sign(message, 3);
-            assertEquals(2404, xmssSignature.length);
+            assertEquals(1556, xmssSignature.length);
             assertTrue(LeanPq.xmssVerify(xmss.publicKey(), message, xmssSignature));
             assertFalse(LeanPq.xmssVerify(xmss.publicKey(), other, xmssSignature));
 
