@@ -1,26 +1,48 @@
 # lean-pq Java bindings
 
-Java 25 bindings for [leanVM](https://github.com/leanEthereum/leanVM)'s post-quantum signatures
+Java bindings for JDK 8 and later, providing [leanVM](https://github.com/leanEthereum/leanVM)'s post-quantum signatures
 and their zkVM-backed aggregation:
 
 - **leanXMSS**: stateful. A key signs at unsigned 32-bit leaf indices; never sign two different
   messages at the same leaf index.
-- **leanSPHINCS**: stateless. A key is its 32-byte seed, signs at most 2^30 messages, and signs
+- **leanSPHINCS**: stateless. A key is its 32-byte seed, signs at most 130,687 messages, and signs
   deterministically.
+- **VRF**: the leanVM consensus VRF tree. A `VrfKey` proves slots under a 40-byte root.
 
-Both schemes use 32-byte public keys and sign 32-byte messages. Signatures are plain `byte[]`
-values: 2404 bytes for leanXMSS and 7740 bytes for leanSPHINCS. An `Aggregate` proves that each
+Both schemes use 40-byte public keys and sign 40-byte messages. Signatures are plain `byte[]`
+values: 2264 bytes for leanXMSS, starting with its leaf index, and 6772 bytes for leanSPHINCS. An `Aggregate` proves that each
 listed public key signed its message, across both schemes, and can absorb earlier aggregates
 recursively.
 
-The public API is a named Java module, `org.ethereum.leanpq`, built on Java's finalized Foreign
-Function & Memory API (FFM/Panama). Native objects are wrapped in `AutoCloseable` types; use
-try-with-resources for `XmssSecretKey`, `SphincsSecretKey`, and `Aggregate`.
+The library uses JNA to call the Rust native ABI. The JAR runs on the class path on JDK 8 and
+later, and exposes the named module `org.ethereum.leanpq` on JDK 9 and later. Use
+try-with-resources for `XmssSecretKey`, `SphincsSecretKey`, `VrfKey`, and `Aggregate`.
 
-## Install
+## Install from JitPack
 
-Published on Maven Central as `io.github.crate-crypto:lean-pq`; its version matches the
-repository's release tag (`vX.Y.Z` is `X.Y.Z`). It needs JDK 25.
+In java-tron's `crypto/build.gradle`, use the fork's JitPack coordinates. Pin `<tag-or-commit>`
+to a revision containing the JDK 8/17 build.
+
+```groovy
+repositories {
+    mavenCentral()
+    maven { url 'https://jitpack.io' }
+}
+dependencies {
+    implementation 'com.github.Federico2014:lean-pq-bindings:<tag-or-commit>'
+}
+```
+
+JitPack builds from the selected Git revision and bundles Linux x86_64, Linux ARM64 and a
+universal macOS library in one JAR. Use a revision that includes the macOS packaging change
+to run on macOS 13 or later with the same JitPack dependency. The older `657a29c` build
+bundles the two Linux architectures.
+
+## Install from Maven Central
+
+The Central coordinates are `io.github.crate-crypto:lean-pq`. The version matches the release
+tag (`vX.Y.Z` is `X.Y.Z`). Version 0.11.1 requires JDK 25. For JDK 8 or 17, use a release that
+includes the JNA binding.
 
 Gradle (Kotlin DSL):
 
@@ -46,20 +68,13 @@ Maven:
 
 ## Native-access permission
 
-The library is a named module, `org.ethereum.leanpq`. A modular application grants it native
-access narrowly:
-
-```sh
-java --enable-native-access=org.ethereum.leanpq ...
-```
-
-On the class path the library is part of the unnamed module, so the flag becomes
-`--enable-native-access=ALL-UNNAMED`. Gradle's JUnit runner executes on the class path, so the
-repository test task uses that broader form.
+JDK 8 and JDK 17 can load the bindings without JVM flags. On JDK 24 and later, pass
+`--enable-native-access=ALL-UNNAMED` for a class-path application, or grant access to
+`com.sun.jna,org.ethereum.leanpq` for a modular application.
 
 ## Native library
 
-The jar bundles the native library for:
+The full-platform release bundles all four entries. JitPack bundles the Linux and macOS entries.
 
 | Platform | Resource in the jar |
 | --- | --- |
@@ -78,36 +93,50 @@ for `x86_64-pc-windows-gnu` and imports only DLLs that ship with Windows, so it 
 or MinGW runtime. Other platforms, including musl-based Linux and Windows on arm64, fail with an
 error naming the platform.
 
+The x86_64 and Linux aarch64 libraries hold the prover once per CPU tier and run the fastest one
+the CPU supports; they need an x86_64 CPU with AVX2 and PCLMULQDQ. On Linux `x86_64` and `aarch64`,
+signature verification runs leanVM's Lean-proved machine code. Except on Windows, the Rust code
+allocates with jemalloc: memory returns to the kernel 12 seconds after the last aggregation, and
+`LeanPq.warmMemory` prepares it for the next one. See [Proving](../../README.md#proving).
+
 To load a different build instead, set `-Dlean.pq.native.path=/path/to/liblean_pq_native.so`
-(or `.dylib`, or `lean_pq_native.dll`) before first use; the bundled libraries are then ignored. Build one with
-`cargo build --release -p lean-pq-native` from the repository root.
+(or `.dylib`, or `lean_pq_native.dll`) before first use; the bundled libraries are then ignored.
+Build one from the repository root, with the prover's CPU tiers (on Linux, after
+`rustup component add llvm-tools` and with `clang` installed):
+
+```sh
+RUSTC_WRAPPER="$PWD/scripts/tier-rustc" cargo build --locked --release -p lean-pq-native
+```
 
 ## Build and test
 
-Requirements: JDK 25, Gradle 9.1 or newer, and Rust (stable toolchain). From the repository root:
+Build with JDK 17, Rust stable and the bundled Gradle wrapper; on Linux (`x86_64` and `aarch64`)
+also with `clang` and Rust's `llvm-tools` component, for the proved signature verification code.
+Install JDK 8 alongside JDK 17 to run the suite on both JVMs.
 
 ```sh
-gradle -p bindings/java test
+bindings/java/gradlew -p bindings/java test
+bindings/java/gradlew -p bindings/java test -PleanPqTestJavaVersion=8
 ```
 
 The test task builds the shared `lean_pq_native` library in release mode (debug builds of leanVM
-prove roughly 30x slower) and supplies its path through `-Dlean.pq.native.path`. One aggregation
-takes seconds and roughly 1.6 GB of memory.
+prove roughly 30x slower), with the prover's CPU tiers except on Windows, and supplies its path
+through `-Dlean.pq.native.path`. One aggregation takes seconds and a few gigabytes of memory.
 
-`gradle -p bindings/java jar` bundles the freshly built host library only. To bundle prebuilt
+`bindings/java/gradlew -p bindings/java jar` bundles the freshly built host library only. To bundle prebuilt
 libraries instead, pass `-PleanPqNativeDir=DIR`, where `DIR/<platform>/` holds the library for each
 platform in the table above; `scripts/build-native.sh <platform> DIR` builds one (the Linux builds
-need [Zig 0.15.2](https://ziglang.org/download/) and `cargo install cargo-zigbuild`, the macOS
-build needs a Mac, and the Windows build needs Windows with Git Bash, the `x86_64-pc-windows-gnu`
-Rust target and MinGW-w64's `gcc` and `objdump` on `PATH`). Local builds have version `0.0.0-SNAPSHOT`; `-Pversion=X.Y.Z` overrides it.
+need [Zig 0.15.2](https://ziglang.org/download/) and
+`cargo install --locked --version 0.23.2 cargo-zigbuild`. The macOS build uses native tools
+on a Mac or Zig on Linux. The Windows build needs Windows with Git Bash, the
+`x86_64-pc-windows-gnu` Rust target and MinGW-w64's `gcc` and `objdump` on `PATH`). Local builds have version `0.0.0-SNAPSHOT`; `-Pversion=X.Y.Z` overrides it.
 
-`scripts/consumer-smoke.sh [GRADLE_ARGS...]` publishes the artifact to a throwaway Maven
-repository, builds a fresh modular project depending on `io.github.crate-crypto:lean-pq` from it,
-and runs that project with `--enable-native-access=org.ethereum.leanpq` and no
-`lean.pq.native.path`, signing, verifying and aggregating with both schemes; on Windows (under
-Git Bash) it runs the consumer twice and checks that both runs use the single cached DLL. CI runs it
-on Linux x86_64 and the release workflow on every bundled platform; set `GRADLE` if Gradle is not on
-`PATH`.
+`scripts/consumer-smoke.sh [GRADLE_ARGS...]` installs the JAR in a throwaway Maven repository
+and runs an independent consumer using its bundled native library. It signs, verifies and
+aggregates with both schemes. Set `LEAN_PQ_SMOKE_JAVA_HOME` to choose the JVM and
+`LEAN_PQ_SMOKE_MODULE=true` to test the module path. Set `LEAN_PQ_SMOKE_MAVEN_REPO`
+to consume an already published artifact from an isolated Maven repository. On Windows (under
+Git Bash), the script also checks DLL cache reuse.
 
 ## Releasing
 
@@ -160,46 +189,84 @@ Builds without `signingInMemoryKey` skip signing. Before the key expires, extend
 ```java
 import org.ethereum.leanpq.*;
 
-try (XmssSecretKey xmss = XmssSecretKey.fromSeed(seed32);
+// A testnet key: fromSeed(seed) is the specification's, over every leaf index.
+try (XmssSecretKey xmss = XmssSecretKey.fromSeedPruned(seed32, 0, 1023);
      SphincsSecretKey sphincs = SphincsSecretKey.fromSeed(otherSeed32)) {
-    byte[] xmssSignature = xmss.sign(message32, 7);
-    boolean xmssValid = LeanPq.xmssVerify(xmss.publicKey(), message32, xmssSignature);
+    byte[] xmssSignature = xmss.sign(message40, 7); // 2264 bytes, the leaf index first
+    boolean xmssValid = LeanPq.xmssVerify(xmss.publicKey(), message40, xmssSignature);
 
-    byte[] sphincsSignature = sphincs.sign(message32);
-    boolean sphincsValid = LeanPq.sphincsVerify(sphincs.publicKey(), message32, sphincsSignature);
+    byte[] sphincsSignature = sphincs.sign(message40);
+    boolean sphincsValid = LeanPq.sphincsVerify(sphincs.publicKey(), message40, sphincsSignature);
 }
 ```
 
 leanXMSS keys are stateful: persist your own durable high-water leaf index alongside
-`XmssSecretKey.toBytes()` and advance it before publishing a signature. `prepare(leafIndex)`
-precomputes signing state ahead of time. Secret-key bytes are secret material: the 32-byte
-leanXMSS seed or the 32-byte leanSPHINCS seed.
+`XmssSecretKey.toBytes()` and advance it before publishing a signature. Secret-key bytes are
+secret material: the 32-byte leanXMSS seed or the 32-byte leanSPHINCS seed.
+
+Building the specification's leanXMSS key (`generate`, `fromSeed`, `fromBytes`) hashes all `2^32`
+one-time keys, which takes hours on one thread and can be neither interrupted nor resumed: build it
+once and keep its cache. `cacheToBytes()` returns that cache, which holds no secret (80 MiB for
+the specification's key), and `fromCacheBytes(seed, publicKey, cache)` loads the key from it
+without building the tree, checking it against the public key. Pass the authentic public key,
+never a copy stored beside the cache: the check does not tie the root to the seed. `fromSeedPruned(seed, first, last)`
+builds a key over those leaf indices only, for testnets and custom setups: its public key is not
+the specification's, so keep the range with the seed. `sign` throws `LeanPqException` for a leaf
+index outside the key's range. A signature's first four bytes are that leaf index, little-endian.
+
+Building a leanSPHINCS key (`generate`, `fromSeed`, `fromBytes`) hashes the first `2^10` one-time
+keys of the top tree, about 629 thousand Keccak permutations; the key keeps them, so `sign` hashes
+only what the signature needs.
+
+## VRF
+
+```java
+try (VrfKey key = VrfKey.fromSeedPruned(vrfSeed32, 1000, 1999)) { // a testnet range, both ends included
+    byte[] root = key.root();
+    byte[] proof = key.proof(1500);
+    boolean opens = LeanPq.vrfVerify(root, 1500, proof);
+}
+```
+
+A VRF key is a 32-byte seed and its slots, the whole tree unless pruned. `fromSeed(seed)` builds
+the key over the full tree, which hashes all `2^32` slots: keep its cache with `cacheToBytes()`
+and rebuild the key with `fromCacheBytes(seed, root, cache)`. A proof is 1320 bytes.
 
 ## Aggregation
 
 `LeanPq.aggregate(children, xmss, sphincs)` verifies every raw signature before proving, accepts
-at most 16 children, and runs one proof at a time per process. `toBytes()` encodes the proof
+at most 16 children, and runs one proof at a time per process. `LeanPq.aggregateOnly` takes the
+claims the result must prove as well, each one the inputs cover. `toBytes()` encodes the proof
 alone, as leanVM encodes it: send the claims alongside it, or let the receiver rebuild them, as
 Ethereum does from its validator bitfields. `Aggregate.fromBytes(bytes, xmssClaims, sphincsClaims)`
 verifies the proof against exactly the claims you pass, in any order (a repeated claim counts
 once), and throws `LeanPqException` for any other set of claims or bytes that are not a proof, so
-every `Aggregate` is proven. `LeanPq.setup()` moves the one-time guest build ahead of the first
-proof; calling it is optional and idempotent.
+every `Aggregate` is proven.
+
+`LeanPq.setup(threads)` starts the prover before the first proof with `threads` threads (0: one
+per physical core); it throws `LeanPqException` if the prover already runs with another count.
+`LeanPq.setLowMemory(true)` lowers the peak memory and slows proving. `LeanPq.warmMemory(bytes)`
+prepares memory so that the next aggregation runs faster; the memory stays until 12 seconds after
+it, and the call throws `LeanPqException` when the operating system refuses that much.
+`LeanPq.protocolVersion()`
+is the protocol version: proofs and signatures interoperate only between builds with the same one.
+See [Proving](../../README.md#proving).
 
 ```java
+import java.util.Collections;
 import java.util.List;
 import org.ethereum.leanpq.*;
 
 try (Aggregate leaf = LeanPq.aggregate(
-         List.of(),
-         List.of(new SignedMessage(xmss.publicKey(), message32, xmss.sign(message32, 7))),
-         List.of(new SignedMessage(sphincs.publicKey(), message32, sphincs.sign(message32))));
-     Aggregate root = LeanPq.aggregate(List.of(leaf), List.of(), List.of());
+         Collections.emptyList(),
+         Collections.singletonList(new SignedMessage(xmss.publicKey(), message40, xmss.sign(message40, 7))),
+         Collections.singletonList(new SignedMessage(sphincs.publicKey(), message40, sphincs.sign(message40))));
+     Aggregate root = LeanPq.aggregate(Collections.singletonList(leaf), Collections.emptyList(), Collections.emptyList());
      // The bytes are the proof alone: the receiver supplies the claims it expects.
      Aggregate received = Aggregate.fromBytes(
          root.toBytes(),
-         List.of(new SignatureClaim(xmss.publicKey(), message32)),
-         List.of(new SignatureClaim(sphincs.publicKey(), message32)))) {
+         Collections.singletonList(new SignatureClaim(xmss.publicKey(), message40)),
+         Collections.singletonList(new SignatureClaim(sphincs.publicKey(), message40)))) {
     List<SignatureClaim> xmssClaims = received.xmssClaims();
     List<SignatureClaim> sphincsClaims = received.sphincsClaims();
 }

@@ -101,44 +101,139 @@ jobs:
         working-directory: bindings/python
 
   java:
-    name: Java 25
-    runs-on: ubuntu-latest
+    name: Java ${{ matrix.java }} / ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-latest
+            java: "8"
+            rust_targets: x86_64-unknown-linux-gnu
+          - platform: linux-aarch64
+            runner: ubuntu-24.04-arm
+            java: "17"
+            rust_targets: aarch64-unknown-linux-gnu
+          - platform: macos-universal
+            runner: macos-15
+            java: "17"
+            rust_targets: x86_64-apple-darwin,aarch64-apple-darwin
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-java@v5
+        if: matrix.java == '8'
         with:
           distribution: temurin
-          java-version: "25"
+          java-version: "8"
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
 
       # Linux builds link leanVM's proved leanSPHINCS and leanXMSS code (bindings/proved_sphincs):
       # clang assembles it and LLVM 19+'s llvm-objcopy localizes it; rustup's llvm-tools has that one.
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: llvm-tools
+          targets: ${{ matrix.rust_targets }}
 
       - uses: Swatinem/rust-cache@v2
 
       - uses: gradle/actions/setup-gradle@v4
 
+      - if: runner.os == 'Linux'
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.15.2
+
+      - name: Install cargo-zigbuild
+        if: runner.os == 'Linux'
+        run: cargo install --locked --version 0.23.2 cargo-zigbuild
+
       - name: Test the native ABI
-        run: cargo test --release -p lean-pq-native --test abi
+        if: matrix.java == '8'
+        run: cargo test --locked --release -p lean-pq-native --test abi
 
       - name: Test Java bindings
-        run: gradle -p bindings/java test
+        run: |
+          bindings/java/gradlew -p bindings/java test \
+            -Porg.gradle.java.installations.fromEnv=JAVA_HOME_8_X64 \
+            -PleanPqTestJavaVersion=${{ matrix.java }}
+
+      - name: Build the release-compatible native library
+        run: sh bindings/java/scripts/build-native.sh ${{ matrix.platform }} native
 
       - name: Check the CPU tiers are built in
-        run: sh scripts/check-tiers target/release/liblean_pq_native.so
+        if: matrix.platform == 'linux-x86_64'
+        run: sh scripts/check-tiers native/linux-x86_64/liblean_pq_native.so
 
-      # Publishes the jar (bundling the host-built library) to a throwaway Maven repository and runs a
-      # fresh modular consumer of io.github.crate-crypto:lean-pq without lean.pq.native.path.
       - name: Run a Maven consumer of the Java bindings
-        run: sh bindings/java/scripts/consumer-smoke.sh
+        env:
+          GRADLE: ${{ github.workspace }}/bindings/java/gradlew
+        run: |
+          if [ "${{ matrix.java }}" = 8 ]; then
+            export LEAN_PQ_SMOKE_JAVA_HOME="${JAVA_HOME_8_X64:?}"
+          fi
+          sh bindings/java/scripts/consumer-smoke.sh -PleanPqNativeDir="$GITHUB_WORKSPACE/native"
+
+      - name: Verify JitPack packaging and Maven coordinates
+        if: matrix.java == '8'
+        env:
+          GROUP: com.github.Federico2014
+          ARTIFACT: lean-pq-bindings
+          VERSION: ci-smoke
+        run: |
+          rustup target add aarch64-unknown-linux-gnu x86_64-apple-darwin aarch64-apple-darwin
+          sh bindings/java/scripts/publish-jitpack.sh "-Dmaven.repo.local=$RUNNER_TEMP/jitpack-m2"
+          artifact="$RUNNER_TEMP/jitpack-m2/com/github/Federico2014/lean-pq-bindings/ci-smoke/lean-pq-bindings-ci-smoke"
+          jar tf "$artifact.jar" > "$RUNNER_TEMP/jitpack-jar-contents"
+          for arch in x86_64 aarch64; do
+            grep -qx "org/ethereum/leanpq/native/linux-$arch/liblean_pq_native.so" "$RUNNER_TEMP/jitpack-jar-contents"
+          done
+          grep -qx "org/ethereum/leanpq/native/macos-universal/liblean_pq_native.dylib" "$RUNNER_TEMP/jitpack-jar-contents"
+          grep -q '<artifactId>jna</artifactId>' "$artifact.pom"
+
+      - uses: actions/upload-artifact@v4
+        if: matrix.java == '8'
+        with:
+          name: java-jitpack-maven
+          path: ${{ runner.temp }}/jitpack-m2
+          if-no-files-found: error
+
+  java-jitpack-macos:
+    name: JitPack JAR / macOS
+    needs: java
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: java-jitpack-maven
+          path: ${{ runner.temp }}/jitpack-m2
+      - name: Verify both macOS slices and run the published JAR
+        env:
+          GRADLE: ${{ github.workspace }}/bindings/java/gradlew
+          LEAN_PQ_SMOKE_MAVEN_REPO: ${{ runner.temp }}/jitpack-m2
+        run: |
+          artifact="$LEAN_PQ_SMOKE_MAVEN_REPO/com/github/Federico2014/lean-pq-bindings/ci-smoke/lean-pq-bindings-ci-smoke.jar"
+          dylib="$RUNNER_TEMP/liblean_pq_native.dylib"
+          unzip -p "$artifact" org/ethereum/leanpq/native/macos-universal/liblean_pq_native.dylib > "$dylib"
+          lipo "$dylib" -verify_arch x86_64 arm64
+          sh bindings/java/scripts/consumer-smoke.sh \
+            -PjitpackGroup=com.github.Federico2014 -PjitpackArtifact=lean-pq-bindings
 
   # The release's Windows build: x86_64-pc-windows-gnu, checked to import only DLLs Windows ships,
   # then loaded from the jar through the per-user cache by a fresh modular consumer.
   java-windows:
-    name: Java 25 / Windows
+    name: Java 17 / Windows
     runs-on: windows-latest
     defaults:
       run:
@@ -149,7 +244,7 @@ jobs:
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
-          java-version: "25"
+          java-version: "17"
 
       # Linux builds link leanVM's proved leanSPHINCS and leanXMSS code (bindings/proved_sphincs):
       # clang assembles it and LLVM 19+'s llvm-objcopy localizes it; rustup's llvm-tools has that one.
@@ -161,11 +256,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.3.1"
 
       - name: Build the Windows native library
         run: sh bindings/java/scripts/build-native.sh windows-x86_64 native
 
-      - name: Run a Maven consumer of the Java bindings
+      - name: Run a modular Maven consumer of the Java bindings
+        env:
+          LEAN_PQ_SMOKE_MODULE: "true"
         run: sh bindings/java/scripts/consumer-smoke.sh -PleanPqNativeDir="$GITHUB_WORKSPACE/native"
 
   node:

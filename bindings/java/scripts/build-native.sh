@@ -2,7 +2,7 @@
 # Build the lean-pq shared library for one platform bundled in the Java jar and stage it as
 # NATIVE_DIR/PLATFORM/<library>, the layout `-PleanPqNativeDir=NATIVE_DIR` expects.
 #   linux-x86_64, linux-aarch64: cargo-zigbuild against glibc 2.17 (needs Zig and cargo-zigbuild)
-#   macos-universal:             x86_64 + arm64 slices joined with lipo (needs a macOS host)
+#   macos-universal:             x86_64 + arm64, built with lipo on macOS or cargo-zigbuild on Linux
 #   windows-x86_64:              x86_64-pc-windows-gnu (needs a Windows host with MinGW-w64's gcc and
 #                                objdump on PATH; run it from Git Bash)
 set -eu
@@ -12,10 +12,15 @@ if [ "$#" -ne 2 ]; then
     exit 64
 fi
 
-script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-repo_dir=$(CDPATH= cd -- "$script_dir/../../.." && pwd)
+script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+repo_dir=$(CDPATH='' cd -- "$script_dir/../../.." && pwd)
 manifest="$repo_dir/bindings/native/Cargo.toml"
 target_dir=${CARGO_TARGET_DIR:-"$repo_dir/target"}
+# Compiles the prover's CPU tiers (scripts/tier-rustc), except on a Windows host, which cannot run the wrapper.
+case "$(uname -s)" in
+MINGW* | MSYS* | CYGWIN*) ;;
+*) export RUSTC_WRAPPER="$repo_dir/scripts/tier-rustc" ;;
+esac
 platform=$1
 out_dir="$2/$platform"
 
@@ -33,9 +38,16 @@ case "$platform" in
         # Rust target triples without the glibc suffix, so .cargo/config.toml's per-target rustflags apply.
         rust_target=x86_64-unknown-linux-gnu
         if [ "$platform" = linux-aarch64 ]; then rust_target=aarch64-unknown-linux-gnu; fi
-        cargo zigbuild --manifest-path "$manifest" --release --target "$rust_target.2.17"
+        # Zig's linker rejects native/build.rs's `-Wl,--no-relax`. On x86_64 it keeps the proved
+        # leanSPHINCS instructions without it; on aarch64 it can rewrite their `adrp` and `add` pairs.
+        LEAN_PQ_LINK_RELAX=allow cargo zigbuild --locked --manifest-path "$manifest" --release --target "$rust_target.2.17"
         install -m 0644 "$target_dir/$rust_target/release/liblean_pq_native.so" "$out_dir/liblean_pq_native.so"
-        newest=$(objdump -T "$out_dir/liblean_pq_native.so" | grep -o 'GLIBC_[0-9.]*' | sed 's/^GLIBC_//' | sort -uV | tail -n 1)
+        versions=$(readelf --version-info --wide "$out_dir/liblean_pq_native.so")
+        newest=$(printf '%s\n' "$versions" | grep -o 'GLIBC_[0-9.]*' | sed 's/^GLIBC_//' | sort -uV | tail -n 1)
+        if [ -z "$newest" ]; then
+            echo "no glibc version requirement found in liblean_pq_native.so" >&2
+            exit 1
+        fi
         if [ "$(printf '%s\n2.17\n' "$newest" | sort -V | tail -n 1)" != 2.17 ]; then
             echo "liblean_pq_native.so needs GLIBC_$newest, above the 2.17 baseline" >&2
             exit 1
@@ -43,16 +55,24 @@ case "$platform" in
         echo "newest glibc symbol version: GLIBC_$newest"
         ;;
     macos-universal)
-        for target in x86_64-apple-darwin aarch64-apple-darwin; do
-            cargo build --manifest-path "$manifest" --release --target "$target"
-        done
-        lipo -create -output "$out_dir/liblean_pq_native.dylib" \
-            "$target_dir/x86_64-apple-darwin/release/liblean_pq_native.dylib" \
-            "$target_dir/aarch64-apple-darwin/release/liblean_pq_native.dylib"
-        lipo "$out_dir/liblean_pq_native.dylib" -verify_arch x86_64 arm64
+        library=liblean_pq_native.dylib
+        if [ "$(uname -s)" = Darwin ]; then
+            for target in x86_64-apple-darwin aarch64-apple-darwin; do
+                cargo build --locked --manifest-path "$manifest" --release --target "$target"
+            done
+            lipo -create -output "$out_dir/$library" \
+                "$target_dir/x86_64-apple-darwin/release/$library" \
+                "$target_dir/aarch64-apple-darwin/release/$library"
+            lipo "$out_dir/$library" -verify_arch x86_64 arm64
+        else
+            # Use Zig's system-library stubs and align Rust with Zig 0.15.2's macOS baseline.
+            MACOSX_DEPLOYMENT_TARGET=13.0 cargo zigbuild --locked --manifest-path "$manifest" \
+                --release --target universal2-apple-darwin
+            install -m 0644 "$target_dir/universal2-apple-darwin/release/$library" "$out_dir/$library"
+        fi
         ;;
     windows-x86_64)
-        cargo build --manifest-path "$manifest" --release --target x86_64-pc-windows-gnu
+        cargo build --locked --manifest-path "$manifest" --release --target x86_64-pc-windows-gnu
         install -m 0644 "$target_dir/x86_64-pc-windows-gnu/release/lean_pq_native.dll" "$out_dir/lean_pq_native.dll"
         # The DLL may import only what every Windows 10+ install ships: System32 DLLs and API sets.
         # MinGW runtime DLLs (libgcc, libwinpthread, libstdc++) and the Visual C++ redistributable
